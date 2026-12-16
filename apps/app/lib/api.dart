@@ -43,13 +43,29 @@ class BudgetApi {
     required String name,
     required String kind,
     required int openingBalanceCents,
+    int? creditLimitCents,
   }) async {
     final body = await _post('/accounts', {
       'name': name,
       'kind': kind,
       'opening_balance_cents': openingBalanceCents,
+      'credit_limit_cents': creditLimitCents,
     });
     return Account.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<Account> updateAccount(String id, Map<String, dynamic> payload) async {
+    final body = await _send('PATCH', '/accounts/$id', payload);
+    return Account.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<Account?> deleteAccount(String id) async {
+    final response = await _client.delete(_uri('/accounts/$id'), headers: _headers);
+    _expect(response, const {200, 204});
+    if (response.statusCode == 204 || response.body.isEmpty) {
+      return null;
+    }
+    return Account.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
 
   Future<List<Category>> categories() async {
@@ -57,9 +73,22 @@ class BudgetApi {
     return (body as List<dynamic>).map((item) => Category.fromJson(item as Map<String, dynamic>)).toList();
   }
 
-  Future<Category> createCategory({required String name, required String kind}) async {
-    final body = await _post('/categories', {'name': name, 'kind': kind});
+  Future<Category> createCategory({
+    required String name,
+    required String kind,
+    String? budgetCategoryId,
+  }) async {
+    final body = await _post('/categories', {
+      'name': name,
+      'kind': kind,
+      'budget_category_id': ?budgetCategoryId,
+    });
     return Category.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<void> deleteCategory(String id) async {
+    final response = await _client.delete(_uri('/categories/$id'), headers: _headers);
+    _expect(response, const {200, 204});
   }
 
   Future<Category> updateCategory(String id, Map<String, dynamic> payload) async {
@@ -87,6 +116,21 @@ class BudgetApi {
     return FileSettings.fromJson(body as Map<String, dynamic>);
   }
 
+  Future<List<MonthSpend>> spendingByMonth() async {
+    final body = await _get('/spending-by-month');
+    return (body as List<dynamic>).map((item) => MonthSpend.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
+  Future<List<MonthSpend>> incomeByMonth() async {
+    final body = await _get('/income-by-month');
+    return (body as List<dynamic>).map((item) => MonthSpend.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
+  Future<List<MonthSpend>> netWorthByMonth() async {
+    final body = await _get('/net-worth-by-month');
+    return (body as List<dynamic>).map((item) => MonthSpend.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
   Future<MonthSummary> summary(String period) async {
     final body = await _get('/summary', {'period': period});
     return MonthSummary.fromJson(body as Map<String, dynamic>);
@@ -109,8 +153,20 @@ class BudgetApi {
         .toList();
   }
 
+  Future<List<TransactionRecord>> allTransactions() async {
+    final body = await _get('/transactions');
+    return (body as List<dynamic>)
+        .map((item) => TransactionRecord.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
   Future<TransactionRecord> createTransaction(Map<String, dynamic> payload) async {
     final body = await _post('/transactions', payload);
+    return TransactionRecord.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<TransactionRecord> updateTransaction(String id, Map<String, dynamic> payload) async {
+    final body = await _send('PATCH', '/transactions/$id', payload);
     return TransactionRecord.fromJson(body as Map<String, dynamic>);
   }
 
@@ -127,6 +183,21 @@ class BudgetApi {
   Future<RecurringRule> createRecurring(Map<String, dynamic> payload) async {
     final body = await _post('/recurring', payload);
     return RecurringRule.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<RecurringRule> updateRecurring(String id, Map<String, dynamic> payload) async {
+    final body = await _send('PUT', '/recurring/$id', payload);
+    return RecurringRule.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<RecurringRule> setRecurringActive(String id, bool active) async {
+    final body = await _send('PATCH', '/recurring/$id', {'active': active});
+    return RecurringRule.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<void> deleteRecurring(String id) async {
+    final response = await _client.delete(_uri('/recurring/$id'), headers: _headers);
+    _expect(response, const {200, 204});
   }
 
   Future<ImportResult> importCsv(String csv) async {

@@ -349,6 +349,7 @@ fn ensure_account(
         kind: kind.as_str().to_string(),
         opening_balance_cents: 0,
         external_id: Some(external_id.to_string()),
+        credit_limit_cents: None,
     })
 }
 

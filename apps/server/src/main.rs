@@ -79,6 +79,8 @@ struct AccountOut {
     opening_balance_cents: i64,
     balance_cents: i64,
     external_id: Option<String>,
+    credit_limit_cents: Option<i64>,
+    closed: bool,
 }
 
 #[derive(Serialize)]
@@ -101,6 +103,10 @@ struct TransactionOut {
     kind: String,
     category_id: Option<String>,
     counterparty_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    funding_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debt_account_id: Option<String>,
     note: String,
     splits: Vec<SplitOut>,
 }
@@ -139,6 +145,7 @@ struct RecurringOut {
     day_of_month: Option<i64>,
     next_on: String,
     active: bool,
+    counterparty_account_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -175,12 +182,25 @@ struct AccountIn {
     kind: String,
     #[serde(default)]
     opening_balance_cents: i64,
+    #[serde(default)]
+    credit_limit_cents: Option<i64>,
 }
 
 #[derive(Deserialize)]
 struct AccountPatch {
     name: Option<String>,
     opening_balance_cents: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_optional_update")]
+    credit_limit_cents: Option<Option<i64>>,
+    closed: Option<bool>,
+}
+
+fn deserialize_optional_update<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
 }
 
 #[derive(Deserialize)]
@@ -233,13 +253,19 @@ struct SplitIn {
 
 #[derive(Deserialize)]
 struct TransactionIn {
-    account_id: String,
+    #[serde(default)]
+    account_id: Option<String>,
     posted_on: String,
     payee: String,
     amount_cents: i64,
     kind: String,
     category_id: Option<String>,
+    #[serde(default)]
     counterparty_account_id: Option<String>,
+    #[serde(default)]
+    funding_account_id: Option<String>,
+    #[serde(default)]
+    debt_account_id: Option<String>,
     #[serde(default)]
     note: String,
     #[serde(default)]
@@ -251,6 +277,7 @@ struct TransactionPatch {
     payee: Option<String>,
     posted_on: Option<String>,
     note: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_update")]
     category_id: Option<Option<String>>,
 }
 
@@ -276,11 +303,27 @@ struct RecurringIn {
     cadence: String,
     day_of_month: Option<i64>,
     next_on: String,
+    counterparty_account_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RecurringPatch {
     active: bool,
+}
+
+#[derive(Deserialize)]
+struct RecurringPut {
+    payee: String,
+    account_id: String,
+    category_id: Option<String>,
+    amount_cents: i64,
+    kind: String,
+    cadence: String,
+    day_of_month: Option<i64>,
+    next_on: String,
+    counterparty_account_id: Option<String>,
+    apply_from: Option<String>,
+    active: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -317,21 +360,27 @@ fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/settings", get(get_settings).put(put_settings))
         .route("/accounts", get(list_accounts).post(create_account))
-        .route("/accounts/{id}", get(get_account).patch(patch_account))
+        .route(
+            "/accounts/{id}",
+            get(get_account).patch(patch_account).delete(delete_account),
+        )
         .route("/categories", get(list_categories).post(create_category))
-        .route("/categories/{id}", patch(patch_category))
+        .route("/categories/{id}", patch(patch_category).delete(delete_category))
         .route("/payees", get(list_payees).post(create_payee))
         .route("/payees/{id}", patch(patch_payee))
         .route("/allocations", get(list_allocations).put(put_allocations))
         .route("/budget", get(get_budget).put(put_budget))
         .route("/summary", get(get_summary))
+        .route("/spending-by-month", get(spending_by_month))
+        .route("/income-by-month", get(income_by_month))
+        .route("/net-worth-by-month", get(net_worth_by_month))
         .route("/transactions", get(list_transactions).post(create_transaction))
         .route(
             "/transactions/{id}",
             patch(patch_transaction).delete(delete_transaction),
         )
         .route("/recurring", get(list_recurring).post(create_recurring))
-        .route("/recurring/{id}", patch(patch_recurring))
+        .route("/recurring/{id}", patch(patch_recurring).put(put_recurring).delete(delete_recurring))
         .route("/import/csv", post(import_csv))
         .route("/connections", get(list_connections))
         .route("/connections/simplefin", post(create_simplefin))
@@ -454,14 +503,7 @@ async fn list_accounts(State(state): State<AppState>) -> Result<Json<Vec<Account
     Ok(Json(
         accounts
             .into_iter()
-            .map(|(account, balance_cents)| AccountOut {
-                id: account.id,
-                name: account.name,
-                kind: account.kind,
-                opening_balance_cents: account.opening_balance_cents,
-                balance_cents,
-                external_id: account.external_id,
-            })
+            .map(|(account, balance_cents)| account_out(account, balance_cents))
             .collect(),
     ))
 }
@@ -476,15 +518,9 @@ async fn create_account(
         kind: body.kind,
         opening_balance_cents: body.opening_balance_cents,
         external_id: None,
+        credit_limit_cents: body.credit_limit_cents,
     })?;
-    Ok(Json(AccountOut {
-        id: account.id,
-        name: account.name,
-        kind: account.kind,
-        opening_balance_cents: account.opening_balance_cents,
-        balance_cents: account.opening_balance_cents,
-        external_id: None,
-    }))
+    Ok(Json(account_out(account.clone(), account.opening_balance_cents)))
 }
 
 async fn get_account(
@@ -499,14 +535,7 @@ async fn get_account(
         .find(|(item, _)| item.id == id)
         .map(|(_, balance)| balance)
         .unwrap_or(account.opening_balance_cents);
-    Ok(Json(AccountOut {
-        id: account.id,
-        name: account.name,
-        kind: account.kind,
-        opening_balance_cents: account.opening_balance_cents,
-        balance_cents,
-        external_id: account.external_id,
-    }))
+    Ok(Json(account_out(account, balance_cents)))
 }
 
 async fn patch_account(
@@ -515,7 +544,13 @@ async fn patch_account(
     Json(body): Json<AccountPatch>,
 ) -> Result<Json<AccountOut>, ApiError> {
     let db = state.lock_db()?;
-    db.update_account(&id, body.name, body.opening_balance_cents)?;
+    db.update_account(
+        &id,
+        body.name,
+        body.opening_balance_cents,
+        body.credit_limit_cents,
+        body.closed,
+    )?;
     let account = db.account(&id)?;
     let balance_cents = db
         .balances()?
@@ -523,14 +558,26 @@ async fn patch_account(
         .find(|(item, _)| item.id == id)
         .map(|(_, balance)| balance)
         .unwrap_or(account.opening_balance_cents);
-    Ok(Json(AccountOut {
-        id: account.id,
-        name: account.name,
-        kind: account.kind,
-        opening_balance_cents: account.opening_balance_cents,
-        balance_cents,
-        external_id: account.external_id,
-    }))
+    Ok(Json(account_out(account, balance_cents)))
+}
+
+async fn delete_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let db = state.lock_db()?;
+    match db.delete_account(&id)? {
+        Some(account) => {
+            let balance_cents = db
+                .balances()?
+                .into_iter()
+                .find(|(item, _)| item.id == id)
+                .map(|(_, balance)| balance)
+                .unwrap_or(account.opening_balance_cents);
+            Ok(Json(account_out(account, balance_cents)).into_response())
+        }
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 async fn list_categories(State(state): State<AppState>) -> Result<Json<Vec<CategoryOut>>, ApiError> {
@@ -564,6 +611,15 @@ async fn create_category(
         )?;
     }
     Ok(Json(category_out(category)))
+}
+
+async fn delete_category(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let db = state.lock_db()?;
+    db.delete_category(&id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn patch_category(
@@ -646,11 +702,27 @@ async fn put_allocations(
     Ok(Json(db.replace_allocations(&rules)?))
 }
 
+async fn spending_by_month(State(state): State<AppState>) -> Result<Json<Vec<db::MonthAmount>>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(db.amounts_by_month("expense")?))
+}
+
+async fn income_by_month(State(state): State<AppState>) -> Result<Json<Vec<db::MonthAmount>>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(db.amounts_by_month("income")?))
+}
+
+async fn net_worth_by_month(State(state): State<AppState>) -> Result<Json<Vec<db::MonthAmount>>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(db.net_worth_by_month()?))
+}
+
 async fn get_summary(
     State(state): State<AppState>,
     Query(query): Query<PeriodQuery>,
 ) -> Result<Json<db::Summary>, ApiError> {
     let db = state.lock_db()?;
+    db.apply_due_recurring()?;
     let period = query.period.unwrap_or_else(current_period);
     Ok(Json(db.summary(&period)?))
 }
@@ -704,6 +776,7 @@ async fn list_transactions(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<TransactionOut>>, ApiError> {
     let db = state.lock_db()?;
+    db.apply_due_recurring()?;
     Ok(Json(
         db.list_transactions(query.period.as_deref(), query.account_id.as_deref())?
             .into_iter()
@@ -717,14 +790,15 @@ async fn create_transaction(
     Json(body): Json<TransactionIn>,
 ) -> Result<Json<TransactionOut>, ApiError> {
     let db = state.lock_db()?;
+    let (account_id, counterparty_account_id) = resolve_transaction_accounts(&body)?;
     let transaction = db.create_transaction(NewTransaction {
-        account_id: body.account_id,
+        account_id,
         posted_on: body.posted_on,
         payee: body.payee,
         amount_cents: body.amount_cents,
         kind: body.kind,
         category_id: body.category_id,
-        counterparty_account_id: body.counterparty_account_id,
+        counterparty_account_id,
         note: body.note,
         external_id: None,
         require_category: false,
@@ -761,6 +835,7 @@ async fn delete_transaction(
 
 async fn list_recurring(State(state): State<AppState>) -> Result<Json<Vec<RecurringOut>>, ApiError> {
     let db = state.lock_db()?;
+    db.apply_due_recurring()?;
     Ok(Json(db.list_recurring()?.into_iter().map(recurring_out).collect()))
 }
 
@@ -778,7 +853,14 @@ async fn create_recurring(
         cadence: body.cadence,
         day_of_month: body.day_of_month,
         next_on: body.next_on,
+        counterparty_account_id: body.counterparty_account_id,
     })?;
+    db.apply_due_recurring()?;
+    let recurring = db
+        .list_recurring()?
+        .into_iter()
+        .find(|item| item.id == recurring.id)
+        .unwrap_or(recurring);
     Ok(Json(recurring_out(recurring)))
 }
 
@@ -789,6 +871,48 @@ async fn patch_recurring(
 ) -> Result<Json<RecurringOut>, ApiError> {
     let db = state.lock_db()?;
     Ok(Json(recurring_out(db.set_recurring_active(&id, body.active)?)))
+}
+
+async fn put_recurring(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RecurringPut>,
+) -> Result<Json<RecurringOut>, ApiError> {
+    let db = state.lock_db()?;
+    let mut recurring = db.update_recurring(
+        &id,
+        NewRecurring {
+            payee: body.payee,
+            account_id: body.account_id,
+            category_id: body.category_id,
+            amount_cents: body.amount_cents,
+            kind: body.kind,
+            cadence: body.cadence,
+            day_of_month: body.day_of_month,
+            next_on: body.next_on,
+            counterparty_account_id: body.counterparty_account_id,
+        },
+        body.apply_from,
+    )?;
+    if let Some(active) = body.active {
+        recurring = db.set_recurring_active(&id, active)?;
+    }
+    db.apply_due_recurring()?;
+    let recurring = db
+        .list_recurring()?
+        .into_iter()
+        .find(|item| item.id == id)
+        .unwrap_or(recurring);
+    Ok(Json(recurring_out(recurring)))
+}
+
+async fn delete_recurring(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let db = state.lock_db()?;
+    db.delete_recurring(&id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn import_csv(
@@ -862,6 +986,7 @@ async fn sync_one(
 
 async fn tool_recurring(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let db = state.lock_db()?;
+    db.apply_due_recurring()?;
     let rules = db.list_recurring()?;
     let detected = db.detected_recurring()?;
     Ok(Json(json!({
@@ -919,6 +1044,19 @@ async fn get_chat(
     Ok(Json(db.list_chat(&thread_id)?))
 }
 
+fn account_out(account: db::Account, balance_cents: i64) -> AccountOut {
+    AccountOut {
+        id: account.id,
+        name: account.name,
+        kind: account.kind,
+        opening_balance_cents: account.opening_balance_cents,
+        balance_cents,
+        external_id: account.external_id,
+        credit_limit_cents: account.credit_limit_cents,
+        closed: account.closed,
+    }
+}
+
 fn category_out(category: db::Category) -> CategoryOut {
     CategoryOut {
         id: category.id,
@@ -930,7 +1068,38 @@ fn category_out(category: db::Category) -> CategoryOut {
     }
 }
 
+fn resolve_transaction_accounts(body: &TransactionIn) -> Result<(String, Option<String>), ApiError> {
+    if body.kind == "debt_payment" {
+        let funding = body
+            .funding_account_id
+            .clone()
+            .or_else(|| body.account_id.clone())
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "a debt payment needs a funding account"))?;
+        let debt = body
+            .debt_account_id
+            .clone()
+            .or_else(|| body.counterparty_account_id.clone())
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "a debt payment needs a debt account"))?;
+        Ok((funding, Some(debt)))
+    } else {
+        let account_id = body
+            .account_id
+            .clone()
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "account_id is required"))?;
+        Ok((account_id, body.counterparty_account_id.clone()))
+    }
+}
+
 fn transaction_out(transaction: db::Transaction) -> TransactionOut {
+    let funding_account_id;
+    let debt_account_id;
+    if transaction.kind == "debt_payment" {
+        funding_account_id = Some(transaction.account_id.clone());
+        debt_account_id = transaction.counterparty_account_id.clone();
+    } else {
+        funding_account_id = None;
+        debt_account_id = None;
+    }
     TransactionOut {
         id: transaction.id,
         account_id: transaction.account_id,
@@ -940,6 +1109,8 @@ fn transaction_out(transaction: db::Transaction) -> TransactionOut {
         kind: transaction.kind,
         category_id: transaction.category_id,
         counterparty_account_id: transaction.counterparty_account_id,
+        funding_account_id,
+        debt_account_id,
         note: transaction.note,
         splits: transaction
             .splits
@@ -964,6 +1135,7 @@ fn recurring_out(rule: db::Recurring) -> RecurringOut {
         day_of_month: rule.day_of_month,
         next_on: rule.next_on,
         active: rule.active,
+        counterparty_account_id: rule.counterparty_account_id,
     }
 }
 
@@ -1005,6 +1177,10 @@ async fn main() {
     let path = data_file();
     let db = match Db::open(&path).and_then(|db| {
         db.migrate()?;
+        let seeded = db.seed_november_2026()?;
+        if seeded > 0 {
+            println!("Seeded {seeded} November 2026 demo transactions");
+        }
         Ok(db)
     }) {
         Ok(db) => db,

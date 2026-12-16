@@ -37,29 +37,35 @@ class _BudgetAppState extends State<BudgetApp> {
     final pages = [
       DashboardScreen(store: store),
       BudgetScreen(store: store),
-      AccountsScreen(store: store),
       ActivityScreen(store: store),
-      ImportScreen(store: store),
+      AccountsScreen(store: store),
       BanksScreen(store: store),
+      ImportScreen(store: store),
       ChatScreen(store: store),
-      SettingsScreen(store: store),
     ];
-    const labels = ['Dashboard', 'Budget', 'Accounts', 'Activity', 'Import', 'Banks', 'Assistant', 'Settings'];
+    const labels = ['Dashboard', 'Budget', 'Activity', 'Accounts', 'Banks', 'Import', 'Assistant'];
     const icons = [
       Icons.dashboard_outlined,
       Icons.calendar_month,
-      Icons.account_balance_wallet,
       Icons.receipt_long,
-      Icons.upload_file,
+      Icons.account_balance_wallet,
       Icons.account_balance,
+      Icons.upload_file,
       Icons.chat_bubble_outline,
-      Icons.tune,
     ];
     return MaterialApp(
       title: 'Budget',
       theme: budgetTheme(),
-      home: Scaffold(
+      builder: (context, child) {
+        return MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(store.textScale)),
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
+      home: Builder(
+        builder: (context) => Scaffold(
         appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: const Text('Budget'),
           actions: [
             Padding(
@@ -71,12 +77,33 @@ class _BudgetAppState extends State<BudgetApp> {
               onPressed: store.checkHealth,
               icon: const Icon(Icons.wifi_tethering),
             ),
-            IconButton(
-              tooltip: 'Server settings',
-              onPressed: () => _settings(context),
-              icon: const Icon(Icons.settings),
+            PopupMenuButton<String>(
+              tooltip: 'Settings',
+              offset: const Offset(0, 40),
+              onSelected: (value) {
+                if (value == 'budget') {
+                  _openSettingsPage(context, 'Budget Settings', SettingsScreen(store: widget.store));
+                } else if (value == 'visual') {
+                  _openSettingsPage(context, 'Visual Settings', VisualSettingsScreen(store: widget.store));
+                }
+              },
+              itemBuilder: (context) => const [
+                PopupMenuItem(value: 'budget', child: Text('Budget Settings')),
+                PopupMenuItem(value: 'visual', child: Text('Visual Settings')),
+              ],
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.settings),
+                    SizedBox(width: 8),
+                    Text('Settings'),
+                  ],
+                ),
+              ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 48),
           ],
         ),
         body: Column(
@@ -100,17 +127,28 @@ class _BudgetAppState extends State<BudgetApp> {
                   }
                   return Row(
                     children: [
-                      NavigationRail(
-                        selectedIndex: _index,
-                        onDestinationSelected: (value) => setState(() => _index = value),
-                        labelType: NavigationRailLabelType.all,
-                        destinations: [
-                          for (var i = 0; i < labels.length; i++)
-                            NavigationRailDestination(
-                              icon: Icon(icons[i]),
-                              label: Text(labels[i]),
+                      LayoutBuilder(
+                        builder: (context, railConstraints) {
+                          return SingleChildScrollView(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(minHeight: railConstraints.maxHeight),
+                              child: IntrinsicHeight(
+                                child: NavigationRail(
+                                  selectedIndex: _index,
+                                  onDestinationSelected: (value) => setState(() => _index = value),
+                                  labelType: NavigationRailLabelType.all,
+                                  destinations: [
+                                    for (var i = 0; i < labels.length; i++)
+                                      NavigationRailDestination(
+                                        icon: Icon(icons[i]),
+                                        label: Text(labels[i]),
+                                      ),
+                                  ],
+                                ),
+                              ),
                             ),
-                        ],
+                          );
+                        },
                       ),
                       const VerticalDivider(width: 1),
                       Expanded(child: page),
@@ -129,6 +167,9 @@ class _BudgetAppState extends State<BudgetApp> {
             return NavigationBar(
               selectedIndex: _index,
               onDestinationSelected: (value) => setState(() => _index = value),
+              labelBehavior: MediaQuery.sizeOf(context).width < 720
+                  ? NavigationDestinationLabelBehavior.onlyShowSelected
+                  : NavigationDestinationLabelBehavior.alwaysShow,
               destinations: [
                 for (var i = 0; i < labels.length; i++)
                   NavigationDestination(icon: Icon(icons[i]), label: labels[i]),
@@ -137,38 +178,18 @@ class _BudgetAppState extends State<BudgetApp> {
           },
         ),
       ),
+      ),
     );
   }
 
-  Future<void> _settings(BuildContext context) async {
-    final base = TextEditingController(text: widget.store.baseUrl);
-    final password = TextEditingController(text: widget.store.password);
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Server'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(controller: base, decoration: const InputDecoration(labelText: 'Base URL')),
-            const SizedBox(height: 12),
-            TextField(
-              controller: password,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: 'Password'),
-            ),
-          ],
+  void _openSettingsPage(BuildContext context, String title, Widget body) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => Scaffold(
+          appBar: AppBar(title: Text(title)),
+          body: body,
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Save')),
-        ],
       ),
     );
-    if (saved == true) {
-      await widget.store.saveConnection(base.text, password.text);
-    }
-    base.dispose();
-    password.dispose();
   }
 }

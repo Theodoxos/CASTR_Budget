@@ -5,6 +5,8 @@ class Account {
     required this.kind,
     required this.openingBalanceCents,
     required this.balanceCents,
+    this.creditLimitCents,
+    this.closed = false,
   });
 
   final String id;
@@ -12,18 +14,26 @@ class Account {
   final String kind;
   final int openingBalanceCents;
   final int balanceCents;
+  final int? creditLimitCents;
+  final bool closed;
 
   factory Account.fromJson(Map<String, dynamic> json) {
     return Account(
       id: json['id'] as String,
       name: json['name'] as String,
       kind: json['kind'] as String,
-      openingBalanceCents: json['opening_balance_cents'] as int,
-      balanceCents: json['balance_cents'] as int,
+      openingBalanceCents: jsonInt(json['opening_balance_cents']) ?? 0,
+      balanceCents: jsonInt(json['balance_cents']) ?? 0,
+      creditLimitCents: jsonInt(json['credit_limit_cents']),
+      closed: json['closed'] as bool? ?? false,
     );
   }
 
   bool get isDebt => kind == 'credit' || kind == 'loan';
+
+  bool get isFunding => kind == 'checking' || kind == 'savings' || kind == 'cash';
+
+  bool get acceptsIncome => kind == 'checking' || kind == 'cash';
 }
 
 class Category {
@@ -55,6 +65,20 @@ class Category {
   }
 }
 
+class MonthSpend {
+  MonthSpend({required this.period, required this.amountCents});
+
+  final String period;
+  final int amountCents;
+
+  factory MonthSpend.fromJson(Map<String, dynamic> json) {
+    return MonthSpend(
+      period: json['period'] as String,
+      amountCents: jsonInt(json['amount_cents']) ?? 0,
+    );
+  }
+}
+
 class AllocationRule {
   AllocationRule({
     required this.id,
@@ -80,8 +104,8 @@ class AllocationRule {
       categoryId: json['category_id'] as String,
       name: json['name'] as String,
       role: json['role'] as String,
-      percentBps: json['percent_bps'] as int?,
-      amountCents: json['amount_cents'] as int?,
+      percentBps: jsonInt(json['percent_bps']),
+      amountCents: jsonInt(json['amount_cents']),
       accountIds: (json['account_ids'] as List<dynamic>? ?? []).map((item) => item as String).toList(),
     );
   }
@@ -109,8 +133,8 @@ class BudgetLine {
       categoryId: json['category_id'] as String,
       name: json['name'] as String,
       kind: json['kind'] as String,
-      plannedCents: json['planned_cents'] as int,
-      actualCents: json['actual_cents'] as int,
+      plannedCents: jsonInt(json['planned_cents']) ?? 0,
+      actualCents: jsonInt(json['actual_cents']) ?? 0,
     );
   }
 }
@@ -159,13 +183,13 @@ class TransactionRecord {
   factory TransactionRecord.fromJson(Map<String, dynamic> json) {
     return TransactionRecord(
       id: json['id'] as String,
-      accountId: json['account_id'] as String,
+      accountId: json['funding_account_id'] as String? ?? json['account_id'] as String,
       postedOn: json['posted_on'] as String,
       payee: json['payee'] as String,
-      amountCents: json['amount_cents'] as int,
+      amountCents: jsonInt(json['amount_cents']) ?? 0,
       kind: json['kind'] as String,
       categoryId: json['category_id'] as String?,
-      counterpartyAccountId: json['counterparty_account_id'] as String?,
+      counterpartyAccountId: json['debt_account_id'] as String? ?? json['counterparty_account_id'] as String?,
       note: json['note'] as String? ?? '',
     );
   }
@@ -181,6 +205,8 @@ class RecurringRule {
     required this.cadence,
     required this.nextOn,
     required this.active,
+    this.categoryId,
+    this.counterpartyAccountId,
   });
 
   final String id;
@@ -191,17 +217,21 @@ class RecurringRule {
   final String cadence;
   final String nextOn;
   final bool active;
+  final String? categoryId;
+  final String? counterpartyAccountId;
 
   factory RecurringRule.fromJson(Map<String, dynamic> json) {
     return RecurringRule(
       id: json['id'] as String,
       payee: json['payee'] as String,
       accountId: json['account_id'] as String,
-      amountCents: json['amount_cents'] as int,
+      amountCents: jsonInt(json['amount_cents']) ?? 0,
       kind: json['kind'] as String,
       cadence: json['cadence'] as String,
       nextOn: json['next_on'] as String,
       active: json['active'] as bool,
+      categoryId: json['category_id'] as String?,
+      counterpartyAccountId: json['counterparty_account_id'] as String?,
     );
   }
 }
@@ -311,14 +341,14 @@ class MonthSummary {
       period: json['period'] as String,
       currency: json['currency'] as String? ?? 'USD',
       budgetType: json['budget_type'] as String?,
-      incomeCents: json['income_cents'] as int? ?? 0,
-      outflowsCents: json['outflows_cents'] as int? ?? 0,
-      moneyInCents: json['money_in_cents'] as int? ?? 0,
-      moneyOutCents: json['money_out_cents'] as int? ?? 0,
-      differenceCents: json['difference_cents'] as int? ?? 0,
-      assetsCents: json['assets_cents'] as int? ?? 0,
-      liabilitiesCents: json['liabilities_cents'] as int? ?? 0,
-      netCents: json['net_cents'] as int? ?? 0,
+      incomeCents: jsonInt(json['income_cents']) ?? 0,
+      outflowsCents: jsonInt(json['outflows_cents']) ?? 0,
+      moneyInCents: jsonInt(json['money_in_cents']) ?? 0,
+      moneyOutCents: jsonInt(json['money_out_cents']) ?? 0,
+      differenceCents: jsonInt(json['difference_cents']) ?? 0,
+      assetsCents: jsonInt(json['assets_cents']) ?? 0,
+      liabilitiesCents: jsonInt(json['liabilities_cents']) ?? 0,
+      netCents: jsonInt(json['net_cents']) ?? 0,
       rules: (json['rules'] as List<dynamic>? ?? [])
           .map((item) => SummaryRule.fromJson(item as Map<String, dynamic>))
           .toList(),
@@ -351,6 +381,8 @@ class SummaryRule {
     required this.checked,
     required this.met,
     required this.differenceCents,
+    this.assignedCents,
+    this.unallocatedCents,
   });
 
   final String categoryId;
@@ -361,17 +393,21 @@ class SummaryRule {
   final bool checked;
   final bool met;
   final int differenceCents;
+  final int? assignedCents;
+  final int? unallocatedCents;
 
   factory SummaryRule.fromJson(Map<String, dynamic> json) {
     return SummaryRule(
       categoryId: json['category_id'] as String? ?? '',
       name: json['name'] as String? ?? '',
       role: json['role'] as String? ?? '',
-      plannedCents: json['planned_cents'] as int? ?? 0,
-      actualCents: json['actual_cents'] as int? ?? 0,
+      plannedCents: jsonInt(json['planned_cents']) ?? 0,
+      actualCents: jsonInt(json['actual_cents']) ?? 0,
       checked: json['checked'] as bool? ?? false,
       met: json['met'] as bool? ?? false,
-      differenceCents: json['difference_cents'] as int? ?? 0,
+      differenceCents: jsonInt(json['difference_cents']) ?? 0,
+      assignedCents: jsonInt(json['assigned_cents']),
+      unallocatedCents: jsonInt(json['unallocated_cents']),
     );
   }
 }
@@ -383,6 +419,8 @@ class EnvelopeLine {
     required this.lastMonthCents,
     required this.thisMonthCents,
     required this.totalCents,
+    this.budgetCategoryId,
+    this.actualCents = 0,
   });
 
   final String categoryId;
@@ -390,14 +428,18 @@ class EnvelopeLine {
   final int lastMonthCents;
   final int thisMonthCents;
   final int totalCents;
+  final String? budgetCategoryId;
+  final int actualCents;
 
   factory EnvelopeLine.fromJson(Map<String, dynamic> json) {
     return EnvelopeLine(
       categoryId: json['category_id'] as String? ?? '',
       name: json['name'] as String? ?? '',
-      lastMonthCents: json['last_month_cents'] as int? ?? 0,
-      thisMonthCents: json['this_month_cents'] as int? ?? 0,
-      totalCents: json['total_cents'] as int? ?? 0,
+      lastMonthCents: jsonInt(json['last_month_cents']) ?? 0,
+      thisMonthCents: jsonInt(json['this_month_cents']) ?? 0,
+      totalCents: jsonInt(json['total_cents']) ?? 0,
+      budgetCategoryId: json['budget_category_id'] as String?,
+      actualCents: jsonInt(json['actual_cents']) ?? 0,
     );
   }
 }
@@ -424,7 +466,7 @@ class ShareGroup {
       points: raw.map((item) {
         final map = item as Map<String, dynamic>;
         final label = weeks ? '${map['start']} – ${map['end']}' : map['date'] as String? ?? '';
-        return SharePoint(label: label, plannedCents: map['planned_cents'] as int? ?? 0);
+        return SharePoint(label: label, plannedCents: jsonInt(map['planned_cents']) ?? 0);
       }).toList(),
     );
   }
@@ -445,10 +487,10 @@ class AssignmentCheck {
 
   factory AssignmentCheck.fromJson(Map<String, dynamic> json) {
     return AssignmentCheck(
-      assignedCents: json['assigned_cents'] as int? ?? 0,
-      incomeCents: json['income_cents'] as int? ?? 0,
+      assignedCents: jsonInt(json['assigned_cents']) ?? 0,
+      incomeCents: jsonInt(json['income_cents']) ?? 0,
       met: json['met'] as bool? ?? false,
-      differenceCents: json['difference_cents'] as int? ?? 0,
+      differenceCents: jsonInt(json['difference_cents']) ?? 0,
     );
   }
 }
@@ -475,4 +517,17 @@ class BudgetProposal {
           .toList(),
     );
   }
+}
+
+int? jsonInt(Object? value) {
+  if (value == null) {
+    return null;
+  }
+  if (value is int) {
+    return value;
+  }
+  if (value is num) {
+    return value.toInt();
+  }
+  return int.tryParse(value.toString());
 }

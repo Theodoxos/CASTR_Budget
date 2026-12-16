@@ -5,6 +5,13 @@ import 'api.dart';
 import 'models.dart';
 import 'money.dart';
 
+double allowedTextScale(double? value) {
+  if (value == 2) {
+    return value!;
+  }
+  return 1;
+}
+
 class BudgetStore extends ChangeNotifier {
   BudgetStore(this.api);
 
@@ -17,16 +24,23 @@ class BudgetStore extends ChangeNotifier {
   FileSettings? fileSettings;
   MonthSummary? summary;
   MonthSummary? homeSummary;
+  List<MonthSpend> spendingByMonth = [];
+  List<MonthSpend> incomeByMonth = [];
+  List<MonthSpend> netWorthByMonth = [];
   List<AllocationRule> allocations = [];
   List<Account> accounts = [];
   List<Category> categories = [];
   BudgetMonth? budget;
   List<TransactionRecord> transactions = [];
+  List<TransactionRecord> homeTransactions = [];
+  List<TransactionRecord> homeLastMonthTransactions = [];
   List<RecurringRule> rules = [];
   List<BankConnection> connections = [];
   List<ChatLine> chat = [];
   String? threadId;
   bool chatBusy = false;
+  double textScale = 1;
+  final expandedBudgetCategories = <String, bool>{};
 
   static Future<BudgetStore> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -34,11 +48,19 @@ class BudgetStore extends ChangeNotifier {
     final password = prefs.getString('password') ?? '';
     final store = BudgetStore(BudgetApi(baseUrl: base, password: password));
     store.threadId = prefs.getString('threadId');
+    store.textScale = allowedTextScale(prefs.getDouble('textScale'));
     return store;
   }
 
   String get baseUrl => api.baseUrl;
   String get password => api.password;
+
+  Future<void> setTextScale(double scale) async {
+    textScale = allowedTextScale(scale);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('textScale', textScale);
+    notifyListeners();
+  }
 
   Future<void> saveConnection(String baseUrl, String password) async {
     api.baseUrl = baseUrl.trim().isEmpty ? 'http://127.0.0.1:8787' : baseUrl.trim();
@@ -59,12 +81,17 @@ class BudgetStore extends ChangeNotifier {
       fileSettings = await api.settings();
       summary = await api.summary(period);
       homeSummary = period == currentPeriod() ? summary : await api.summary(currentPeriod());
+      spendingByMonth = await api.spendingByMonth();
+      incomeByMonth = await api.incomeByMonth();
+      netWorthByMonth = await api.netWorthByMonth();
       accounts = await api.accounts();
       categories = await api.categories();
       allocations = await api.allocations();
       budget = await api.budget(period);
       currency = budget?.currency ?? 'USD';
       transactions = await api.transactions(period);
+      homeTransactions = period == currentPeriod() ? List.of(transactions) : await api.transactions(currentPeriod());
+      homeLastMonthTransactions = await api.transactions(shiftPeriod(currentPeriod(), -1));
       rules = await api.recurring();
       connections = await api.connections();
     } on ApiException catch (err) {
@@ -161,7 +188,9 @@ class BudgetStore extends ChangeNotifier {
       if (fileSettings?.budgetType != type) {
         fileSettings = await api.updateSettings({'budget_type': type});
       }
-      if (type == 'fifty_thirty_twenty' || type == 'pay_yourself_first') {
+      if (type == 'fifty_thirty_twenty' ||
+          type == 'fifty_thirty_twenty_envelope' ||
+          type == 'pay_yourself_first') {
         final payload = <Map<String, dynamic>>[];
         for (final rule in rules) {
           final name = (rule['name'] as String).trim();
@@ -188,12 +217,12 @@ class BudgetStore extends ChangeNotifier {
             'role': rule['role'],
             'percent_bps': rule['percent_bps'],
             'amount_cents': rule['amount_cents'],
-            'account_ids': rule['role'] == 'spending' ? <String>[] : rule['account_ids'],
+            'account_ids': rule['role'] == 'debt_paydown' ? rule['account_ids'] : <String>[],
           });
         }
         allocations = await api.replaceAllocations(payload);
       }
-      if (type == 'envelope') {
+      if (type == 'envelope' || type == 'fifty_thirty_twenty_envelope') {
         for (final entry in carryOver.entries) {
           await api.updateCategory(entry.key, {'carry_over': entry.value});
         }
@@ -230,14 +259,14 @@ class BudgetStore extends ChangeNotifier {
     return null;
   }
 
-  Future<void> addAccount(String name, String kind, int opening) async {
-    await api.createAccount(name: name, kind: kind, openingBalanceCents: opening);
-    await refresh();
-  }
-
-  Future<void> addCategory(String name, String kind) async {
+  Future<void> addAccount(String name, String kind, int opening, {int? creditLimitCents}) async {
     try {
-      await api.createCategory(name: name, kind: kind);
+      await api.createAccount(
+        name: name,
+        kind: kind,
+        openingBalanceCents: opening,
+        creditLimitCents: creditLimitCents,
+      );
       await refresh();
     } on ApiException catch (err) {
       error = err.message;
@@ -248,17 +277,114 @@ class BudgetStore extends ChangeNotifier {
     }
   }
 
+  Future<void> setCreditLimit(String id, int? cents) async {
+    try {
+      await api.updateAccount(id, {'credit_limit_cents': cents});
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+  }
+
+  Future<void> updateAccount(String id, Map<String, dynamic> payload) async {
+    try {
+      await api.updateAccount(id, payload);
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+  }
+
+  Future<void> removeAccount(String id) async {
+    try {
+      await api.deleteAccount(id);
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+  }
+
+  Future<Category?> addCategory(String name, String kind, {String? budgetCategoryId}) async {
+    try {
+      final category = await api.createCategory(
+        name: name,
+        kind: kind,
+        budgetCategoryId: budgetCategoryId,
+      );
+      await refresh();
+      return category;
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+    return null;
+  }
+
+  Future<bool> deleteCategory(String id) async {
+    try {
+      await api.deleteCategory(id);
+      await refresh();
+      return true;
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+    return false;
+  }
+
   Future<void> savePlans(Map<String, int> plans) async {
     final lines = plans.entries
         .map((entry) => {'category_id': entry.key, 'planned_cents': entry.value})
         .toList();
-    budget = await api.saveBudget(period, lines);
+    try {
+      budget = await api.saveBudget(period, lines);
+      summary = await api.summary(period);
+      if (period == currentPeriod()) {
+        homeSummary = summary;
+      }
+      error = null;
+    } on ApiException catch (err) {
+      error = err.message;
+    } catch (_) {
+      error = 'Cannot reach the server.';
+    }
     notifyListeners();
   }
 
   Future<void> addTransaction(Map<String, dynamic> payload) async {
     try {
       await api.createTransaction(payload);
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+  }
+
+  Future<void> updateTransaction(String id, Map<String, dynamic> payload) async {
+    try {
+      await api.updateTransaction(id, payload);
       await refresh();
     } on ApiException catch (err) {
       error = err.message;
@@ -276,6 +402,21 @@ class BudgetStore extends ChangeNotifier {
 
   Future<void> addRecurring(Map<String, dynamic> payload) async {
     await api.createRecurring(payload);
+    await refresh();
+  }
+
+  Future<void> updateRecurring(String id, Map<String, dynamic> payload) async {
+    await api.updateRecurring(id, payload);
+    await refresh();
+  }
+
+  Future<void> setRecurringActive(String id, bool active) async {
+    await api.setRecurringActive(id, active);
+    await refresh();
+  }
+
+  Future<void> removeRecurring(String id) async {
+    await api.deleteRecurring(id);
     await refresh();
   }
 

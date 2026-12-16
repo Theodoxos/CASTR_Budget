@@ -1,5 +1,5 @@
 use thiserror::Error;
-use time::{Month, OffsetDateTime};
+use time::{Date, Duration, Month, OffsetDateTime};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CoreError {
@@ -40,6 +40,20 @@ impl AccountKind {
 
     pub fn is_debt(self) -> bool {
         matches!(self, Self::Credit | Self::Loan)
+    }
+
+    /// Checking, savings, or cash — the funding side of a debt payment.
+    pub fn is_funding_account(self) -> bool {
+        matches!(self, Self::Checking | Self::Savings | Self::Cash)
+    }
+
+    /// Credit card or loan — the debt side of a debt payment.
+    pub fn is_debt_account(self) -> bool {
+        self.is_debt()
+    }
+
+    pub fn accepts_income(self) -> bool {
+        matches!(self, Self::Checking | Self::Cash)
     }
 }
 
@@ -97,6 +111,7 @@ impl TxKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cadence {
+    Daily,
     Weekly,
     Monthly,
 }
@@ -104,6 +119,7 @@ pub enum Cadence {
 impl Cadence {
     pub fn parse(value: &str) -> Result<Self, CoreError> {
         match value {
+            "daily" => Ok(Self::Daily),
             "weekly" => Ok(Self::Weekly),
             "monthly" => Ok(Self::Monthly),
             other => Err(CoreError::Message(format!("unknown cadence {other}"))),
@@ -112,13 +128,14 @@ impl Cadence {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Daily => "daily",
             Self::Weekly => "weekly",
             Self::Monthly => "monthly",
         }
     }
 }
 
-pub fn parse_iso_date(value: &str) -> Result<(), CoreError> {
+fn iso_date(value: &str) -> Result<Date, CoreError> {
     let parts: Vec<_> = value.split('-').collect();
     if parts.len() != 3 {
         return Err(CoreError::Message("date must be YYYY-MM-DD".into()));
@@ -136,9 +153,58 @@ pub fn parse_iso_date(value: &str) -> Result<(), CoreError> {
         return Err(CoreError::Message("date must be YYYY-MM-DD".into()));
     }
     let month = Month::try_from(month).map_err(|_| CoreError::Message("date must be YYYY-MM-DD".into()))?;
-    time::Date::from_calendar_date(year, month, day)
-        .map_err(|_| CoreError::Message("date must be YYYY-MM-DD".into()))?;
-    Ok(())
+    Date::from_calendar_date(year, month, day).map_err(|_| CoreError::Message("date must be YYYY-MM-DD".into()))
+}
+
+pub fn parse_iso_date(value: &str) -> Result<(), CoreError> {
+    iso_date(value).map(|_| ())
+}
+
+pub fn format_iso_date(date: Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+pub fn today_iso() -> String {
+    format_iso_date(OffsetDateTime::now_utc().date())
+}
+
+pub fn advance_recurring_on(
+    date: &str,
+    cadence: Cadence,
+    day_of_month: Option<i64>,
+) -> Result<String, CoreError> {
+    let start = iso_date(date)?;
+    match cadence {
+        Cadence::Daily => Ok(format_iso_date(start.saturating_add(Duration::days(1)))),
+        Cadence::Weekly => Ok(format_iso_date(start.saturating_add(Duration::days(7)))),
+        Cadence::Monthly => {
+            let month_num = u8::from(start.month());
+            let (year, month) = if month_num == 12 {
+                (start.year() + 1, 1u8)
+            } else {
+                (start.year(), month_num + 1)
+            };
+            let month = Month::try_from(month)
+                .map_err(|_| CoreError::Message("date must be YYYY-MM-DD".into()))?;
+            let preferred = day_of_month
+                .and_then(|day| u8::try_from(day).ok())
+                .filter(|day| *day >= 1)
+                .unwrap_or(start.day());
+            let mut day = preferred;
+            while day >= 1 {
+                if let Ok(next) = Date::from_calendar_date(year, month, day) {
+                    return Ok(format_iso_date(next));
+                }
+                day -= 1;
+            }
+            Err(CoreError::Message("date must be YYYY-MM-DD".into()))
+        }
+    }
 }
 
 pub fn parse_period(value: &str) -> Result<(), CoreError> {
@@ -343,6 +409,14 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
             }
         }
         TxKind::Income => {
+            if !draft.source_kind.accepts_income() {
+                return Err(CoreError::Message(
+                    "income can only be added to a checking or cash account".into(),
+                ));
+            }
+            if draft.dest_kind.is_some() {
+                return Err(CoreError::Message("income is recorded on one account".into()));
+            }
             if draft.require_category && draft.category_kind != Some(CategoryKind::Income) {
                 return Err(CoreError::Message("income needs an income category".into()));
             }
@@ -367,12 +441,17 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
             }
         }
         TxKind::DebtPayment => {
-            let dest = draft.dest_kind.ok_or_else(|| {
-                CoreError::Message("a debt payment needs a card or loan account".into())
+            let debt = draft.dest_kind.ok_or_else(|| {
+                CoreError::Message("a debt payment needs a debt account".into())
             })?;
-            if draft.source_kind.is_debt() || !dest.is_debt() {
+            if !draft.source_kind.is_funding_account() {
                 return Err(CoreError::Message(
-                    "a debt payment moves money from an asset account to a card or loan".into(),
+                    "the funding account must be checking, savings, or cash".into(),
+                ));
+            }
+            if !debt.is_debt_account() {
+                return Err(CoreError::Message(
+                    "the debt account must be a credit card or loan".into(),
                 ));
             }
             if draft.category_kind.is_some() {
@@ -780,11 +859,50 @@ mod tests {
             require_category: true,
         };
         assert!(validate_transaction(&ok).is_ok());
-        let bad = TxDraft {
+        let savings_funding = TxDraft {
+            source_kind: AccountKind::Savings,
+            dest_kind: Some(AccountKind::Credit),
+            ..ok.clone()
+        };
+        assert!(validate_transaction(&savings_funding).is_ok());
+        let bad_debt = TxDraft {
             dest_kind: Some(AccountKind::Savings),
+            ..ok.clone()
+        };
+        assert!(validate_transaction(&bad_debt).is_err());
+        let bad_funding = TxDraft {
+            source_kind: AccountKind::Credit,
             ..ok
         };
-        assert!(validate_transaction(&bad).is_err());
+        assert!(validate_transaction(&bad_funding).is_err());
+    }
+
+    #[test]
+    fn income_only_on_checking_or_cash() {
+        let checking = TxDraft {
+            kind: TxKind::Income,
+            amount_cents: 100,
+            source_kind: AccountKind::Checking,
+            dest_kind: None,
+            category_kind: None,
+            require_category: false,
+        };
+        assert!(validate_transaction(&checking).is_ok());
+        assert!(validate_transaction(&TxDraft {
+            source_kind: AccountKind::Cash,
+            ..checking.clone()
+        })
+        .is_ok());
+        assert!(validate_transaction(&TxDraft {
+            source_kind: AccountKind::Savings,
+            ..checking.clone()
+        })
+        .is_err());
+        assert!(validate_transaction(&TxDraft {
+            source_kind: AccountKind::Credit,
+            ..checking
+        })
+        .is_err());
     }
 
     #[test]
@@ -852,5 +970,25 @@ mod tests {
         assert!(miss.checked && !miss.met && miss.difference_cents == 2_000);
         let saved = evaluate_rule(PlanRole::Savings, 20_000, 20_000, true, 100_000, true);
         assert!(saved.checked && saved.met);
+    }
+
+    #[test]
+    fn recurring_dates_step_by_week_and_month() {
+        assert_eq!(
+            advance_recurring_on("2026-12-31", Cadence::Daily, None).unwrap(),
+            "2027-01-01"
+        );
+        assert_eq!(
+            advance_recurring_on("2026-12-08", Cadence::Weekly, None).unwrap(),
+            "2026-12-15"
+        );
+        assert_eq!(
+            advance_recurring_on("2026-01-31", Cadence::Monthly, Some(31)).unwrap(),
+            "2026-02-28"
+        );
+        assert_eq!(
+            advance_recurring_on("2026-02-28", Cadence::Monthly, Some(31)).unwrap(),
+            "2026-03-31"
+        );
     }
 }
