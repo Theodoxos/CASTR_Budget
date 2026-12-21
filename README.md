@@ -59,7 +59,3 @@ docker compose up --build
 ```
 
 The compose file publishes port 8787 and stores the database in the `budget-data` volume. Open `http://127.0.0.1:8787` and enter that password in the app.
-
-## CSV import
-
-Required columns: `date`, `payee`, `amount`, `account`. Optional: `kind`, `category`. See the requirements for the rules.

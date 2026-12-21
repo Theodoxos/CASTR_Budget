@@ -200,11 +200,6 @@ class BudgetApi {
     _expect(response, const {200, 204});
   }
 
-  Future<ImportResult> importCsv(String csv) async {
-    final body = await _post('/import/csv', {'csv': csv});
-    return ImportResult.fromJson(body as Map<String, dynamic>);
-  }
-
   Future<List<BankConnection>> connections() async {
     final body = await _get('/connections');
     return (body as List<dynamic>)
@@ -266,6 +261,20 @@ class BudgetApi {
         }
       }
     }
+  }
+
+  Future<List<BackupCopy>> backups() async {
+    final body = await _get('/backups');
+    return (body as List<dynamic>).map((item) => BackupCopy.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
+  Future<BackupCopy> backupNow() async {
+    final body = await _post('/backups', {});
+    return BackupCopy.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<void> restoreBackup(String id) async {
+    await _post('/backups/$id/restore', {});
   }
 
   Future<ImportResult> syncConnection(String id) async {

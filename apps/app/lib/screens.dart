@@ -1,4 +1,3 @@
-import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'models.dart';
@@ -271,8 +270,13 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
   int? _hoverDay;
   Offset? _hoverOffset;
 
-  static const _thisMonthColor = Color(0xFFE57373);
+  static const _thisMonthOver = Color(0xFFE57373);
+  static const _thisMonthUnder = Color(0xFF81C784);
   static const _lastMonthColor = Color(0xFF8A8A8A);
+
+  Color _thisMonthColor(int thisCents, int lastCents) {
+    return thisCents > lastCents ? _thisMonthOver : _thisMonthUnder;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -280,11 +284,13 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
     final thisMonth = widget.store.homeTransactions.where((tx) => tx.kind == 'expense').toList();
     final lastMonth = widget.store.homeLastMonthTransactions.where((tx) => tx.kind == 'expense').toList();
     final total = thisMonth.fold<int>(0, (sum, tx) => sum + tx.amountCents);
+    final lastTotal = lastMonth.fold<int>(0, (sum, tx) => sum + tx.amountCents);
+    final thisMonthColor = _thisMonthColor(total, lastTotal);
     Widget spendingCard({required bool expand}) {
       final plot = thisMonth.isEmpty && lastMonth.isEmpty
           ? const Text('No spending this month or last month.')
           : _byDay
-              ? _dayChart(context, period, thisMonth, lastMonth)
+              ? _dayChart(context, period, thisMonth, lastMonth, thisMonthColor)
               : SingleChildScrollView(child: _categoryChart(context, thisMonth, lastMonth));
       return Card(
       child: Padding(
@@ -338,7 +344,7 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
                 const SizedBox(width: 6),
                 const Text('Last month'),
                 const SizedBox(width: 16),
-                _legendDot(_thisMonthColor),
+                _legendDot(thisMonthColor),
                 const SizedBox(width: 6),
                 const Text('This month'),
               ],
@@ -566,6 +572,7 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
     String period,
     List<TransactionRecord> thisMonth,
     List<TransactionRecord> lastMonth,
+    Color thisMonthColor,
   ) {
     final days = daysInPeriod(period);
     final lastDays = daysInPeriod(shiftPeriod(period, -1));
@@ -627,7 +634,7 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
                       dayLabel: (day) => 'Day $day',
                       highlightLabel: _axisMoney(label),
                       labelStyle: Theme.of(context).textTheme.labelSmall ?? const TextStyle(fontSize: 11),
-                      thisMonthColor: _thisMonthColor,
+                      thisMonthColor: thisMonthColor,
                       lastMonthColor: _lastMonthColor,
                     ),
                   ),
@@ -801,7 +808,7 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
                     Row(
                       children: [
                         Expanded(child: Text(name, overflow: TextOverflow.ellipsis)),
-                        Text(formatCents(thisTotals[name] ?? 0)),
+                        Text(_axisMoney(thisTotals[name] ?? 0)),
                       ],
                     ),
                     const SizedBox(height: 4),
@@ -831,7 +838,7 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
                                 height: 8,
                                 width: thisWidth,
                                 decoration: BoxDecoration(
-                                  color: _thisMonthColor,
+                                  color: _thisMonthColor(thisTotals[name] ?? 0, lastTotals[name] ?? 0),
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                               ),
@@ -1131,43 +1138,7 @@ List<int> _signedAxisTicks(List<MonthSpend> points) {
     lo -= 10000;
     hi += 10000;
   }
-  final span = (hi - lo).abs();
-  const steps = [
-    100,
-    200,
-    500,
-    1000,
-    2000,
-    5000,
-    10000,
-    20000,
-    25000,
-    50000,
-    100000,
-    200000,
-    250000,
-    500000,
-    1000000,
-    2000000,
-    5000000,
-    10000000,
-    20000000,
-    50000000,
-    100000000,
-  ];
-  var step = steps.last;
-  for (final candidate in steps) {
-    if (span <= candidate * 4) {
-      step = candidate;
-      break;
-    }
-  }
-  lo = (lo / step).floor() * step;
-  hi = (hi / step).ceil() * step;
-  if (lo == hi) {
-    hi += step;
-  }
-  return [for (var value = lo; value <= hi; value += step) value];
+  return _ticksFromRange(lo, hi);
 }
 
 class _NetWorthPainter extends CustomPainter {
@@ -1307,45 +1278,107 @@ class _NetWorthPainter extends CustomPainter {
 }
 
 String _axisMoney(int cents) {
-  final text = formatCents(cents.abs());
+  final sign = cents < 0 ? '-' : '';
+  final abs = cents.abs();
+  if (abs >= 100000000000) {
+    return '$sign\$${_compactUnits(abs, 100000000000, 'B')}';
+  }
+  if (abs >= 100000000) {
+    return '$sign\$${_compactUnits(abs, 100000000, 'M')}';
+  }
+  if (abs >= 100000) {
+    return '$sign\$${_compactUnits(abs, 100000, 'k')}';
+  }
+  final text = formatCents(abs);
   final body = text.endsWith('.00') ? text.substring(0, text.length - 3) : text;
-  return cents < 0 ? '-\$$body' : '\$$body';
+  return '$sign\$$body';
+}
+
+String _compactUnits(int absCents, int unitCents, String suffix) {
+  final whole = absCents ~/ unitCents;
+  final tenth = ((absCents % unitCents) * 10) ~/ unitCents;
+  if (tenth == 0 || whole >= 100) {
+    return '$whole$suffix';
+  }
+  return '$whole.$tenth$suffix';
+}
+
+int _niceStep(int target) {
+  if (target <= 100) {
+    return 100;
+  }
+  var mag = 1;
+  var n = target;
+  while (n >= 10) {
+    n ~/= 10;
+    mag *= 10;
+  }
+  final first = target ~/ mag;
+  if (first <= 1) {
+    return mag;
+  }
+  if (first <= 2) {
+    return 2 * mag;
+  }
+  if (first <= 5) {
+    return 5 * mag;
+  }
+  return 10 * mag;
+}
+
+int _floorToStep(int value, int step) {
+  if (value >= 0) {
+    return (value ~/ step) * step;
+  }
+  if (value % step == 0) {
+    return value;
+  }
+  return (value ~/ step) * step - step;
+}
+
+int _ceilToStep(int value, int step) {
+  if (value <= 0) {
+    return (value ~/ step) * step;
+  }
+  if (value % step == 0) {
+    return value;
+  }
+  return (value ~/ step) * step + step;
+}
+
+List<int> _ticksFromRange(int lo, int hi) {
+  if (hi < lo) {
+    final swap = lo;
+    lo = hi;
+    hi = swap;
+  }
+  if (lo == hi) {
+    hi += 100;
+  }
+  var step = _niceStep(((hi - lo + 3) ~/ 4).clamp(1, 1 << 62));
+  var start = _floorToStep(lo, step);
+  var end = _ceilToStep(hi, step);
+  if (start == end) {
+    end += step;
+  }
+  var ticks = [for (var value = start; value <= end; value += step) value];
+  while (ticks.length > 7) {
+    step *= 2;
+    start = _floorToStep(lo, step);
+    end = _ceilToStep(hi, step);
+    if (start == end) {
+      end += step;
+    }
+    ticks = [for (var value = start; value <= end; value += step) value];
+  }
+  return ticks;
 }
 
 List<int> _axisTicks(int maxCents) {
   if (maxCents <= 0) {
     return const [0, 100];
   }
-  const steps = [
-    100,
-    200,
-    500,
-    1000,
-    2000,
-    2500,
-    5000,
-    10000,
-    20000,
-    25000,
-    50000,
-    100000,
-    200000,
-    250000,
-    500000,
-    1000000,
-    2000000,
-    5000000,
-    10000000,
-  ];
-  for (final step in steps) {
-    if (maxCents <= step * 4) {
-      final top = ((maxCents + step - 1) ~/ step) * step;
-      return [for (var value = 0; value <= top; value += step) value];
-    }
-  }
-  final step = steps.last;
-  final top = ((maxCents + step - 1) ~/ step) * step;
-  return [for (var value = 0; value <= top; value += step) value];
+  return _ticksFromRange(0, maxCents);
 }
 
 class _SpendComparePainter extends CustomPainter {
@@ -1365,7 +1398,7 @@ class _SpendComparePainter extends CustomPainter {
     required this.lastMonthColor,
   });
 
-  static const plotLeft = 56.0;
+  static const plotLeft = 64.0;
   static const plotRight = 16.0;
   static const plotTop = 20.0;
   static const plotBottom = 32.0;
@@ -2144,7 +2177,7 @@ class _BudgetScreenState extends State<BudgetScreen> {
     return Material(
       color: row.parent ? Colors.white : const Color(0xFFFBFCFD),
       child: InkWell(
-        onTap: row.onToggle,
+        onTap: row.onOpen ?? row.onToggle,
         child: DecoratedBox(
           decoration: BoxDecoration(
             color: row.parent ? Colors.white : const Color(0xFFFBFCFD),
@@ -2227,7 +2260,7 @@ class _BudgetScreenState extends State<BudgetScreen> {
     return Material(
       color: row.parent ? Colors.white : const Color(0xFFFBFCFD),
       child: InkWell(
-        onTap: row.onToggle,
+        onTap: row.onOpen ?? row.onToggle,
         child: DecoratedBox(
           decoration: BoxDecoration(
             color: row.parent ? Colors.white : const Color(0xFFFBFCFD),
@@ -2400,7 +2433,71 @@ class _BudgetScreenState extends State<BudgetScreen> {
         }
       }
     }
+    _addUncategorizedRows(rows, start, endExclusive);
     return rows;
+  }
+
+  void _addUncategorizedRows(List<_BudgetTableRow> rows, String start, String endExclusive) {
+    const key = '_uncategorized';
+    final items = store.transactions.where((tx) {
+      if (tx.kind != 'expense' || tx.categoryId != null) {
+        return false;
+      }
+      return tx.postedOn.compareTo(start) >= 0 && tx.postedOn.compareTo(endExclusive) < 0;
+    }).toList()
+      ..sort((a, b) => a.postedOn.compareTo(b.postedOn));
+    var expenseCents = 0;
+    for (final tx in items) {
+      expenseCents += tx.amountCents;
+    }
+    final expanded = store.expandedBudgetCategories.putIfAbsent(key, () => items.isNotEmpty);
+    rows.add(
+      _lineRow(
+        name: 'Uncategorized',
+        role: 'spending',
+        subtitle: items.isEmpty
+            ? 'Expenses with no category'
+            : _countLabel(items.length, 'expense'),
+        remainingLabel: null,
+        plannedMonth: 0,
+        planned: 0,
+        actual: expenseCents,
+        income: 0,
+        parent: true,
+        expanded: expanded,
+        onToggle: items.isEmpty
+            ? null
+            : () => setState(() => store.expandedBudgetCategories[key] = !expanded),
+        metOverride: items.isEmpty,
+        statusOverride: items.isEmpty ? 'Clear' : 'Needs category',
+      ),
+    );
+    if (items.isNotEmpty && expanded) {
+      for (final tx in items) {
+        rows.add(
+          _lineRow(
+            name: tx.payee,
+            role: 'spending',
+            subtitle: 'Expense · ${tx.postedOn}',
+            plannedMonth: 0,
+            planned: 0,
+            actual: tx.amountCents,
+            income: 0,
+            parent: false,
+            metOverride: false,
+            statusOverride: 'Needs category',
+            onOpen: () => _openEditTransaction(context, store, tx),
+          ),
+        );
+      }
+    }
+  }
+
+  String _countLabel(int count, String noun) {
+    if (count == 1) {
+      return '1 $noun';
+    }
+    return '$count ${noun}s';
   }
 
   _BudgetTableRow _lineRow({
@@ -2415,13 +2512,17 @@ class _BudgetScreenState extends State<BudgetScreen> {
     required bool parent,
     bool expanded = true,
     VoidCallback? onToggle,
+    VoidCallback? onOpen,
+    bool? metOverride,
+    String? statusOverride,
   }) {
     final savings = role == 'savings' || role == 'debt_paydown';
     final remaining = planned - actual;
-    final met = savings ? remaining <= 0 : remaining >= 0;
-    final status = savings
-        ? (met ? 'Goal met' : '\$${formatCents(remaining)} short')
-        : (met ? 'Within budget' : '\$${formatCents(-remaining)} over');
+    final met = metOverride ?? (savings ? remaining <= 0 : remaining >= 0);
+    final status = statusOverride ??
+        (savings
+            ? (met ? 'Goal met' : '\$${formatCents(remaining)} short')
+            : (met ? 'Within budget' : '\$${formatCents(-remaining)} over'));
     return _BudgetTableRow(
       name: name,
       subtitle: subtitle,
@@ -2429,6 +2530,7 @@ class _BudgetScreenState extends State<BudgetScreen> {
       parent: parent,
       expanded: expanded,
       onToggle: onToggle,
+      onOpen: onOpen,
       color: _bucketColor(name, role),
       icon: _bucketIcon(name, role),
       monthPercent: _percentOfIncome(plannedMonth, income),
@@ -2563,6 +2665,7 @@ class _BudgetTableRow {
     required this.parent,
     required this.expanded,
     required this.onToggle,
+    this.onOpen,
     required this.color,
     required this.icon,
     required this.monthPercent,
@@ -2580,6 +2683,7 @@ class _BudgetTableRow {
   final bool parent;
   final bool expanded;
   final VoidCallback? onToggle;
+  final VoidCallback? onOpen;
   final Color color;
   final IconData icon;
   final String monthPercent;
@@ -2599,6 +2703,8 @@ Color _bucketColor(String name, String role) {
       return const Color(0xFF7797CC);
     case 'savings':
       return const Color(0xFFAA8BC8);
+    case 'uncategorized':
+      return const Color(0xFF8A7A5A);
     default:
       return role == 'savings' ? const Color(0xFFAA8BC8) : const Color(0xFF57708E);
   }
@@ -2612,6 +2718,8 @@ IconData _bucketIcon(String name, String role) {
       return Icons.shopping_bag_outlined;
     case 'savings':
       return Icons.savings_outlined;
+    case 'uncategorized':
+      return Icons.label_off_outlined;
     default:
       if (role == 'savings') {
         return Icons.savings_outlined;
@@ -3845,89 +3953,6 @@ class _ActivityScreenState extends State<ActivityScreen> {
   }
 }
 
-class ImportScreen extends StatefulWidget {
-  const ImportScreen({super.key, required this.store});
-
-  final BudgetStore store;
-
-  @override
-  State<ImportScreen> createState() => _ImportScreenState();
-}
-
-class _ImportScreenState extends State<ImportScreen> {
-  final _csv = TextEditingController(
-    text: 'date,payee,amount,account,category,kind\n',
-  );
-  ImportResult? _result;
-  String? _error;
-
-  @override
-  void dispose() {
-    _csv.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.all(24),
-      children: [
-        const Text('Columns: date, payee, amount, account. Optional: category, kind.'),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _csv,
-          minLines: 8,
-          maxLines: 16,
-          decoration: const InputDecoration(labelText: 'CSV'),
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          children: [
-            OutlinedButton(
-              onPressed: () async {
-                final file = await FilePicker.platform.pickFiles(
-                  type: FileType.custom,
-                  allowedExtensions: ['csv'],
-                  withData: true,
-                );
-                final bytes = file?.files.single.bytes;
-                if (bytes != null) {
-                  setState(() => _csv.text = String.fromCharCodes(bytes));
-                }
-              },
-              child: const Text('Choose file'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                try {
-                  final result = await widget.store.importCsv(_csv.text);
-                  setState(() {
-                    _result = result;
-                    _error = null;
-                  });
-                } catch (err) {
-                  setState(() => _error = err.toString());
-                }
-              },
-              child: const Text('Import'),
-            ),
-          ],
-        ),
-        if (_result != null) ...[
-          const SizedBox(height: 16),
-          Text('Added ${_result!.added}. Skipped ${_result!.skipped}.'),
-          ..._result!.errors.map((error) => Text(error)),
-        ],
-        if (_error != null) ...[
-          const SizedBox(height: 16),
-          Text(_error!),
-        ],
-      ],
-    );
-  }
-}
-
 class BanksScreen extends StatelessWidget {
   const BanksScreen({super.key, required this.store});
 
@@ -3938,7 +3963,7 @@ class BanksScreen extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const Text('Credentials stay on the server. A sync adds transactions through the same importer as CSV.'),
+        const Text('Credentials stay on the server. A sync writes transactions through the normal budget API.'),
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,
@@ -5109,6 +5134,118 @@ class _MoneyField extends StatelessWidget {
       keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
       inputFormatters: const [MoneyCentsFormatter()],
       onChanged: onChanged,
+    );
+  }
+}
+
+class BackupScreen extends StatefulWidget {
+  const BackupScreen({super.key, required this.store});
+
+  final BudgetStore store;
+
+  @override
+  State<BackupScreen> createState() => _BackupScreenState();
+}
+
+class _BackupScreenState extends State<BackupScreen> {
+  List<BackupCopy> _copies = [];
+  var _loading = true;
+  var _busy = false;
+
+  BudgetStore get store => widget.store;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    setState(() => _loading = true);
+    try {
+      final copies = await store.listBackups();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _copies = copies;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _backupNow() async {
+    setState(() => _busy = true);
+    await store.backupNow();
+    await _reload();
+    if (mounted) {
+      setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _restore(BackupCopy copy) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Restore backup?'),
+        content: Text('Replace the current budget with the copy from ${copy.label}?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Restore')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    setState(() => _busy = true);
+    await store.restoreBackup(copy.id);
+    await _reload();
+    if (mounted) {
+      setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final last = store.fileSettings?.lastBackupOn;
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        Text(
+          last == null ? 'No backup has been written yet.' : 'Last backup: $last',
+          style: Theme.of(context).textTheme.bodyLarge,
+        ),
+        const SizedBox(height: 16),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton(
+            onPressed: _busy ? null : _backupNow,
+            child: Text(_busy ? 'Working' : 'Back up now'),
+          ),
+        ),
+        const SizedBox(height: 24),
+        if (_loading)
+          const Center(child: CircularProgressIndicator())
+        else if (_copies.isEmpty)
+          const Text('No copies yet.')
+        else
+          for (final copy in _copies)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(copy.current ? '${copy.label} (today)' : copy.label),
+              subtitle: Text('${copy.bytes} bytes'),
+              trailing: TextButton(
+                onPressed: _busy ? null : () => _restore(copy),
+                child: const Text('Restore'),
+              ),
+            ),
+      ],
     );
   }
 }

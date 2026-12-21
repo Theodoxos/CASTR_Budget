@@ -7,6 +7,7 @@ use budget_core::{
     TxDraft, TxEffect, TxKind, Weekday,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
 use serde::Serialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -25,8 +26,19 @@ impl From<CoreError> for DbError {
     }
 }
 
+pub const BEFORE_RESTORE_ID: &str = "before-restore";
+
 pub struct Db {
     conn: Connection,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct BackupEntry {
+    pub id: String,
+    pub date: Option<String>,
+    pub bytes: u64,
+    pub current: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -352,7 +364,10 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn migrate(&self) -> Result<(), DbError> {
@@ -815,6 +830,146 @@ impl Db {
             self.apply_budget_type_defaults()?;
         }
         self.settings()
+    }
+
+    pub fn maybe_daily_backup(&self) -> Result<bool, DbError> {
+        let today = today_iso();
+        if self.settings()?.last_backup_on.as_deref() == Some(today.as_str()) {
+            return Ok(false);
+        }
+        self.backup_now()?;
+        Ok(true)
+    }
+
+    pub fn backup_now(&self) -> Result<BackupEntry, DbError> {
+        let today = today_iso();
+        let dest = self.dated_backup_path(&today)?;
+        self.snapshot_to(&dest)?;
+        self.set_last_backup_on(&today)?;
+        self.entry_for(&dest, Some(today), true)
+    }
+
+    pub fn list_backups(&self) -> Result<Vec<BackupEntry>, DbError> {
+        let today = today_iso();
+        let dir = self.backups_dir()?;
+        let mut dated = Vec::new();
+        let mut before = None;
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(&dir).map_err(|err| DbError::Message(err.to_string()))? {
+                let entry = entry.map_err(|err| DbError::Message(err.to_string()))?;
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "budget-before-restore.db" {
+                    before = Some(self.entry_for(&path, None, false)?);
+                    continue;
+                }
+                let Some(date) = name
+                    .strip_prefix("budget-")
+                    .and_then(|value| value.strip_suffix(".db"))
+                    .filter(|value| is_backup_date(value))
+                else {
+                    continue;
+                };
+                dated.push(self.entry_for(&path, Some(date.to_string()), date == today)?);
+            }
+        }
+        dated.sort_by(|a, b| b.id.cmp(&a.id));
+        let mut out = Vec::new();
+        if let Some(before) = before {
+            out.push(before);
+        }
+        out.extend(dated);
+        Ok(out)
+    }
+
+    pub fn restore(&mut self, id: &str) -> Result<(), DbError> {
+        let source = self.backup_file(id)?;
+        if !source.exists() {
+            return Err(DbError::Message(format!("backup {id} not found")));
+        }
+        let today = today_iso();
+        let today_path = self.dated_backup_path(&today)?;
+        if !today_path.exists() {
+            self.snapshot_to(&today_path)?;
+            self.set_last_backup_on(&today)?;
+        }
+        if id != BEFORE_RESTORE_ID {
+            let before = self.backups_dir()?.join("budget-before-restore.db");
+            self.snapshot_to(&before)?;
+        }
+        self.replace_live_with(&source)
+    }
+
+    fn backups_dir(&self) -> Result<PathBuf, DbError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok(parent.join("backups"))
+    }
+
+    fn dated_backup_path(&self, date: &str) -> Result<PathBuf, DbError> {
+        Ok(self.backups_dir()?.join(format!("budget-{date}.db")))
+    }
+
+    fn backup_file(&self, id: &str) -> Result<PathBuf, DbError> {
+        if id == BEFORE_RESTORE_ID {
+            return Ok(self.backups_dir()?.join("budget-before-restore.db"));
+        }
+        if !is_backup_date(id) {
+            return Err(DbError::Message("unknown backup".into()));
+        }
+        self.dated_backup_path(id)
+    }
+
+    fn snapshot_to(&self, dest: &Path) -> Result<(), DbError> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| DbError::Message(err.to_string()))?;
+        }
+        if dest.exists() {
+            std::fs::remove_file(dest).map_err(|err| DbError::Message(err.to_string()))?;
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let sql = format!("VACUUM INTO '{}'", sqlite_path(dest));
+        self.conn.execute(&sql, [])?;
+        Ok(())
+    }
+
+    fn set_last_backup_on(&self, date: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE settings SET last_backup_on = ?1 WHERE id = 1",
+            params![date],
+        )?;
+        Ok(())
+    }
+
+    fn entry_for(&self, path: &Path, date: Option<String>, current: bool) -> Result<BackupEntry, DbError> {
+        let bytes = std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        Ok(BackupEntry {
+            id: date.clone().unwrap_or_else(|| BEFORE_RESTORE_ID.to_string()),
+            date,
+            bytes,
+            current,
+        })
+    }
+
+    fn replace_live_with(&mut self, source: &Path) -> Result<(), DbError> {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let live = self.path.clone();
+        self.conn = Connection::open_in_memory()?;
+        remove_sidecars(&live);
+        std::fs::copy(source, &live).map_err(|err| DbError::Message(err.to_string()))?;
+        remove_sidecars(&live);
+        let conn = Connection::open(&live)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        self.conn = conn;
+        self.migrate()?;
+        Ok(())
     }
 
     pub fn list_accounts(&self) -> Result<Vec<Account>, DbError> {
@@ -3101,6 +3256,32 @@ fn map_transaction(row: &rusqlite::Row<'_>) -> rusqlite::Result<Transaction> {
     })
 }
 
+fn sqlite_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").replace('\'', "''")
+}
+
+fn is_backup_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes.iter().enumerate().all(|(i, byte)| {
+            if i == 4 || i == 7 {
+                true
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+}
+
+fn remove_sidecars(live: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut name = live.as_os_str().to_os_string();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
+}
+
 fn require_name(value: &str) -> Result<String, DbError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -3126,7 +3307,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("budget-test-{nanos}.db"));
+        let dir = std::env::temp_dir().join(format!("budget-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("budget.db");
         let db = Db::open(&path).unwrap();
         db.migrate().unwrap();
         db
@@ -3876,5 +4059,63 @@ mod tests {
         let summary = db.summary("2026-11").unwrap();
         assert_eq!(summary.income_cents, 800_000);
         assert!(summary.envelopes.iter().any(|line| line.name == "Rent"));
+    }
+
+    #[test]
+    fn daily_backup_writes_once_and_now_overwrites() {
+        let db = temp_db();
+        assert!(db.maybe_daily_backup().unwrap());
+        let today = today_iso();
+        let path = db.dated_backup_path(&today).unwrap();
+        assert!(path.exists());
+        assert_eq!(db.settings().unwrap().last_backup_on.as_deref(), Some(today.as_str()));
+        let first_len = std::fs::metadata(&path).unwrap().len();
+        assert!(!db.maybe_daily_backup().unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), first_len);
+        db.create_account(NewAccount {
+            name: "Checking".into(),
+            kind: "checking".into(),
+            opening_balance_cents: 0,
+            external_id: None,
+            credit_limit_cents: None,
+        })
+        .unwrap();
+        db.backup_now().unwrap();
+        assert!(path.exists());
+        assert_eq!(db.settings().unwrap().last_backup_on.as_deref(), Some(today.as_str()));
+        assert!(std::fs::metadata(&path).unwrap().len() >= first_len);
+    }
+
+    #[test]
+    fn restore_replaces_live_file_with_a_copy() {
+        let mut db = temp_db();
+        db.create_account(NewAccount {
+            name: "Keep".into(),
+            kind: "checking".into(),
+            opening_balance_cents: 100,
+            external_id: None,
+            credit_limit_cents: None,
+        })
+        .unwrap();
+        db.backup_now().unwrap();
+        let today = today_iso();
+        db.create_account(NewAccount {
+            name: "Later".into(),
+            kind: "savings".into(),
+            opening_balance_cents: 50,
+            external_id: None,
+            credit_limit_cents: None,
+        })
+        .unwrap();
+        assert_eq!(db.list_accounts().unwrap().len(), 2);
+        db.restore(&today).unwrap();
+        let names: Vec<_> = db.list_accounts().unwrap().into_iter().map(|account| account.name).collect();
+        assert_eq!(names, vec!["Keep"]);
+        let backups = db.list_backups().unwrap();
+        assert!(backups.iter().any(|entry| entry.id == BEFORE_RESTORE_ID));
+        db.restore(BEFORE_RESTORE_ID).unwrap();
+        let names: Vec<_> = db.list_accounts().unwrap().into_iter().map(|account| account.name).collect();
+        assert!(names.contains(&"Later".to_string()));
+        assert!(names.contains(&"Keep".to_string()));
     }
 }

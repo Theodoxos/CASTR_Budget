@@ -40,17 +40,15 @@ class _BudgetAppState extends State<BudgetApp> {
       ActivityScreen(store: store),
       AccountsScreen(store: store),
       BanksScreen(store: store),
-      ImportScreen(store: store),
       ChatScreen(store: store),
     ];
-    const labels = ['Dashboard', 'Budget', 'Activity', 'Accounts', 'Banks', 'Import', 'Assistant'];
+    const labels = ['Dashboard', 'Budget', 'Activity', 'Accounts', 'Banks', 'Assistant'];
     const icons = [
       Icons.dashboard_outlined,
       Icons.calendar_month,
       Icons.receipt_long,
       Icons.account_balance_wallet,
       Icons.account_balance,
-      Icons.upload_file,
       Icons.chat_bubble_outline,
     ];
     return MaterialApp(
@@ -85,11 +83,14 @@ class _BudgetAppState extends State<BudgetApp> {
                   _openSettingsPage(context, 'Budget Settings', SettingsScreen(store: widget.store));
                 } else if (value == 'visual') {
                   _openSettingsPage(context, 'Visual Settings', VisualSettingsScreen(store: widget.store));
+                } else if (value == 'backup') {
+                  _openSettingsPage(context, 'Backup', BackupScreen(store: widget.store));
                 }
               },
               itemBuilder: (context) => const [
                 PopupMenuItem(value: 'budget', child: Text('Budget Settings')),
                 PopupMenuItem(value: 'visual', child: Text('Visual Settings')),
+                PopupMenuItem(value: 'backup', child: Text('Backup')),
               ],
               child: const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 12),

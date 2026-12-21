@@ -106,6 +106,41 @@ class BudgetStore extends ChangeNotifier {
     }
   }
 
+  Future<void> backupNow() async {
+    error = null;
+    notifyListeners();
+    try {
+      await api.backupNow();
+      fileSettings = await api.settings();
+      error = null;
+    } on ApiException catch (err) {
+      error = err.message;
+    } catch (_) {
+      error = 'Cannot reach the server.';
+    }
+    notifyListeners();
+  }
+
+  Future<List<BackupCopy>> listBackups() async {
+    return api.backups();
+  }
+
+  Future<void> restoreBackup(String id) async {
+    error = null;
+    notifyListeners();
+    try {
+      await api.restoreBackup(id);
+      error = null;
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+  }
+
   Future<void> checkHealth() async {
     try {
       serverUp = await api.health();
@@ -176,6 +211,7 @@ class BudgetStore extends ChangeNotifier {
       useDay: useDay ?? current?.useDay ?? false,
       financialGoal: current?.financialGoal,
       budgetType: budgetType ?? current?.budgetType,
+      lastBackupOn: current?.lastBackupOn,
     );
   }
 
@@ -418,12 +454,6 @@ class BudgetStore extends ChangeNotifier {
   Future<void> removeRecurring(String id) async {
     await api.deleteRecurring(id);
     await refresh();
-  }
-
-  Future<ImportResult> importCsv(String csv) async {
-    final result = await api.importCsv(csv);
-    await refresh();
-    return result;
   }
 
   Future<void> addSimplefin(String label, String accessUrl) async {

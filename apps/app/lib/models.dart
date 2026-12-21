@@ -276,6 +276,7 @@ class FileSettings {
     required this.useDay,
     required this.financialGoal,
     required this.budgetType,
+    this.lastBackupOn,
   });
 
   final String currency;
@@ -284,6 +285,7 @@ class FileSettings {
   final bool useDay;
   final String? financialGoal;
   final String? budgetType;
+  final String? lastBackupOn;
 
   factory FileSettings.fromJson(Map<String, dynamic> json) {
     return FileSettings(
@@ -293,8 +295,34 @@ class FileSettings {
       useDay: json['use_day'] as bool? ?? false,
       financialGoal: json['financial_goal'] as String?,
       budgetType: json['budget_type'] as String?,
+      lastBackupOn: json['last_backup_on'] as String?,
     );
   }
+}
+
+class BackupCopy {
+  BackupCopy({
+    required this.id,
+    required this.bytes,
+    required this.current,
+    this.date,
+  });
+
+  final String id;
+  final String? date;
+  final int bytes;
+  final bool current;
+
+  factory BackupCopy.fromJson(Map<String, dynamic> json) {
+    return BackupCopy(
+      id: json['id'] as String,
+      date: json['date'] as String?,
+      bytes: jsonInt(json['bytes']) ?? 0,
+      current: json['current'] as bool? ?? false,
+    );
+  }
+
+  String get label => date ?? 'Before last restore';
 }
 
 class MonthSummary {

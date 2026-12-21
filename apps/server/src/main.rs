@@ -1,4 +1,5 @@
 mod assistant;
+#[allow(dead_code)]
 mod csv_import;
 mod sync;
 
@@ -327,11 +328,6 @@ struct RecurringPut {
 }
 
 #[derive(Deserialize)]
-struct CsvIn {
-    csv: String,
-}
-
-#[derive(Deserialize)]
 struct SimplefinIn {
     label: String,
     access_url: String,
@@ -381,7 +377,8 @@ fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         )
         .route("/recurring", get(list_recurring).post(create_recurring))
         .route("/recurring/{id}", patch(patch_recurring).put(put_recurring).delete(delete_recurring))
-        .route("/import/csv", post(import_csv))
+        .route("/backups", get(list_backup_files).post(backup_now))
+        .route("/backups/{id}/restore", post(restore_backup))
         .route("/connections", get(list_connections))
         .route("/connections/simplefin", post(create_simplefin))
         .route("/connections/gocardless", post(create_gocardless))
@@ -432,20 +429,22 @@ async fn require_password(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    if state.password.is_none() {
-        return next.run(request).await;
+    if let Some(expected) = state.password.as_deref() {
+        let presented = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if presented != Some(expected) {
+            return error(StatusCode::UNAUTHORIZED, "a password is required").into_response();
+        }
     }
-    let expected = state.password.as_deref().unwrap_or("");
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if presented == Some(expected) {
-        next.run(request).await
-    } else {
-        error(StatusCode::UNAUTHORIZED, "a password is required").into_response()
+    if let Ok(db) = state.lock_db() {
+        if let Err(err) = db.maybe_daily_backup() {
+            eprintln!("daily backup skipped: {err}");
+        }
     }
+    next.run(request).await
 }
 
 async fn require_token(
@@ -495,6 +494,42 @@ async fn put_settings(
         budget_type: body.budget_type,
     })?;
     Ok(Json(settings_out(settings)))
+}
+
+#[derive(Serialize)]
+struct BackupOut {
+    id: String,
+    date: Option<String>,
+    bytes: u64,
+    current: bool,
+}
+
+fn backup_out(entry: db::BackupEntry) -> BackupOut {
+    BackupOut {
+        id: entry.id,
+        date: entry.date,
+        bytes: entry.bytes,
+        current: entry.current,
+    }
+}
+
+async fn list_backup_files(State(state): State<AppState>) -> Result<Json<Vec<BackupOut>>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(db.list_backups()?.into_iter().map(backup_out).collect()))
+}
+
+async fn backup_now(State(state): State<AppState>) -> Result<Json<BackupOut>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(backup_out(db.backup_now()?)))
+}
+
+async fn restore_backup(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut db = state.lock_db()?;
+    db.restore(&id)?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn list_accounts(State(state): State<AppState>) -> Result<Json<Vec<AccountOut>>, ApiError> {
@@ -915,14 +950,6 @@ async fn delete_recurring(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn import_csv(
-    State(state): State<AppState>,
-    Json(body): Json<CsvIn>,
-) -> Result<Json<ImportReport>, ApiError> {
-    let db = state.lock_db()?;
-    Ok(Json(csv_import::import_csv(&db, &body.csv)?))
-}
-
 async fn list_connections(State(state): State<AppState>) -> Result<Json<Vec<ConnectionOut>>, ApiError> {
     let db = state.lock_db()?;
     Ok(Json(
@@ -1229,7 +1256,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("budget-server-{nanos}.db"));
+        let dir = std::env::temp_dir().join(format!("budget-server-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("budget.db");
         let db = Db::open(&path).unwrap();
         db.migrate().unwrap();
         router(build_state(db, 8787, None), None)
@@ -1378,5 +1407,77 @@ mod tests {
             .unwrap();
         let payees = body_json(payees).await;
         assert_eq!(payees.as_array().unwrap()[0]["name"], "Payroll");
+    }
+
+    #[tokio::test]
+    async fn backup_now_lists_and_restores() {
+        let app = test_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/accounts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Checking","kind":"checking"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+
+        let backup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/backups")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backup.status(), StatusCode::OK);
+        let backup = body_json(backup).await;
+        let id = backup["id"].as_str().unwrap();
+
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/accounts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Savings","kind":"savings"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let restored = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/backups/{id}/restore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.status(), StatusCode::OK);
+
+        let listed = app
+            .oneshot(Request::builder().uri("/accounts").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let accounts = body_json(listed).await;
+        let names: Vec<_> = accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Checking"]);
     }
 }
