@@ -10,7 +10,7 @@ const budgetTypes = <String, String>{
 
 bool _isHybrid(String? type) => type == 'fifty_thirty_twenty_envelope';
 
-const _dashboardPanelHeight = 428.0;
+const _dashboardPanelHeight = 480.0;
 
 String? _fixedPercentRole(String name) {
   switch (name.trim().toLowerCase()) {

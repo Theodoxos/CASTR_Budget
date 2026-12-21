@@ -64,7 +64,12 @@ class _BudgetAppState extends State<BudgetApp> {
         builder: (context) => Scaffold(
         appBar: AppBar(
           automaticallyImplyLeading: false,
-          title: const Text('Budget'),
+          title: Image.asset(
+            'assets/cast_logo.png',
+            height: 32,
+            fit: BoxFit.contain,
+            alignment: Alignment.centerLeft,
+          ),
           actions: [
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),
