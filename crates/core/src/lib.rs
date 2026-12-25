@@ -86,6 +86,7 @@ pub enum TxKind {
     Expense,
     Transfer,
     DebtPayment,
+    Ignore,
 }
 
 impl TxKind {
@@ -95,6 +96,7 @@ impl TxKind {
             "expense" => Ok(Self::Expense),
             "transfer" => Ok(Self::Transfer),
             "debt_payment" => Ok(Self::DebtPayment),
+            "ignore" => Ok(Self::Ignore),
             other => Err(CoreError::Message(format!("unknown transaction kind {other}"))),
         }
     }
@@ -105,8 +107,31 @@ impl TxKind {
             Self::Expense => "expense",
             Self::Transfer => "transfer",
             Self::DebtPayment => "debt_payment",
+            Self::Ignore => "ignore",
         }
     }
+}
+
+/// Fold bank junk so `STARBUCKS #123` and `Starbucks` share a rule key.
+pub fn normalize_payee(name: &str) -> String {
+    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = collapsed.to_lowercase();
+    let mut tokens: Vec<&str> = lower.split_whitespace().collect();
+    while tokens.last().is_some_and(|token| is_store_number_token(token)) {
+        tokens.pop();
+    }
+    tokens.join(" ")
+}
+
+fn is_store_number_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '#' | '*' | '-' | '.' | ','));
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some(rest) = token.strip_prefix('#') {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    trimmed.chars().all(|c| c.is_ascii_digit())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,11 +362,19 @@ pub fn signed_effect(viewer_id: &str, viewer_kind: AccountKind, tx: &TxEffect) -
                 tx.amount_cents
             }
         }
+        TxKind::Ignore => 0,
         TxKind::Expense if is_source => {
             if debt {
                 tx.amount_cents
             } else {
                 -tx.amount_cents
+            }
+        }
+        TxKind::Expense if is_dest => {
+            if debt {
+                -tx.amount_cents
+            } else {
+                0
             }
         }
         TxKind::Transfer if is_source => {
@@ -407,6 +440,23 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
                     "an expense is recorded on one account".into(),
                 ));
             }
+            if let Some(dest) = draft.dest_kind {
+                if dest != AccountKind::Loan {
+                    return Err(CoreError::Message(
+                        "an expense can only pay a loan account".into(),
+                    ));
+                }
+                if !draft.source_kind.is_funding_account() {
+                    return Err(CoreError::Message(
+                        "the funding account must be checking, savings, or cash".into(),
+                    ));
+                }
+                if draft.category_kind != Some(CategoryKind::Expense) {
+                    return Err(CoreError::Message(
+                        "a loan payment needs an expense category".into(),
+                    ));
+                }
+            }
         }
         TxKind::Income => {
             if !draft.source_kind.accepts_income() {
@@ -416,9 +466,6 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
             }
             if draft.dest_kind.is_some() {
                 return Err(CoreError::Message("income is recorded on one account".into()));
-            }
-            if draft.require_category && draft.category_kind != Some(CategoryKind::Income) {
-                return Err(CoreError::Message("income needs an income category".into()));
             }
             if draft.category_kind == Some(CategoryKind::Expense) {
                 return Err(CoreError::Message(
@@ -458,6 +505,14 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
                 return Err(CoreError::Message(
                     "a debt payment has no category; the purchase was already spending".into(),
                 ));
+            }
+        }
+        TxKind::Ignore => {
+            if draft.dest_kind.is_some() {
+                return Err(CoreError::Message("an ignored transaction is recorded on one account".into()));
+            }
+            if draft.category_kind.is_some() {
+                return Err(CoreError::Message("an ignored transaction has no category".into()));
             }
         }
     }
@@ -785,6 +840,13 @@ mod tests {
     }
 
     #[test]
+    fn normalize_payee_strips_store_numbers() {
+        assert_eq!(normalize_payee("STARBUCKS #1234"), normalize_payee("Starbucks"));
+        assert_eq!(normalize_payee("  Starbucks   #123  "), "starbucks");
+        assert_eq!(normalize_payee("PAYMENT THANK YOU"), "payment thank you");
+    }
+
+    #[test]
     fn parses_decimal_amounts() {
         assert_eq!(parse_decimal_to_cents("12.34").unwrap(), 1234);
         assert_eq!(parse_decimal_to_cents("-0.1").unwrap(), -10);
@@ -819,6 +881,33 @@ mod tests {
         assert_eq!(
             account_balance(0, "sav", AccountKind::Savings, &txs),
             1000
+        );
+    }
+
+    #[test]
+    fn expense_to_a_loan_pays_the_loan_down() {
+        let payment = tx(TxKind::Expense, "chk", Some("loan"), 2000);
+        assert_eq!(
+            account_balance(10000, "chk", AccountKind::Checking, &[payment.clone()]),
+            8000
+        );
+        assert_eq!(
+            account_balance(50000, "loan", AccountKind::Loan, &[payment]),
+            48000
+        );
+    }
+
+    #[test]
+    fn ignore_does_not_change_the_account_balance() {
+        let ignored = tx(TxKind::Ignore, "chk", None, 2000);
+        assert_eq!(
+            account_balance(10000, "chk", AccountKind::Checking, &[ignored.clone()]),
+            10000
+        );
+        let on_card = tx(TxKind::Ignore, "card", None, 2000);
+        assert_eq!(
+            account_balance(5000, "card", AccountKind::Credit, &[on_card]),
+            5000
         );
     }
 
@@ -875,6 +964,52 @@ mod tests {
             ..ok
         };
         assert!(validate_transaction(&bad_funding).is_err());
+    }
+
+    #[test]
+    fn expense_can_pay_a_loan_but_not_a_credit_card() {
+        let loan = TxDraft {
+            kind: TxKind::Expense,
+            amount_cents: 100,
+            source_kind: AccountKind::Checking,
+            dest_kind: Some(AccountKind::Loan),
+            category_kind: Some(CategoryKind::Expense),
+            require_category: true,
+        };
+        assert!(validate_transaction(&loan).is_ok());
+        assert!(validate_transaction(&TxDraft {
+            dest_kind: Some(AccountKind::Credit),
+            ..loan.clone()
+        })
+        .is_err());
+        assert!(validate_transaction(&TxDraft {
+            dest_kind: Some(AccountKind::Savings),
+            ..loan.clone()
+        })
+        .is_err());
+        assert!(validate_transaction(&TxDraft {
+            category_kind: None,
+            ..loan
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn income_is_its_own_category() {
+        let income = TxDraft {
+            kind: TxKind::Income,
+            amount_cents: 100,
+            source_kind: AccountKind::Checking,
+            dest_kind: None,
+            category_kind: None,
+            require_category: true,
+        };
+        assert!(validate_transaction(&income).is_ok());
+        assert!(validate_transaction(&TxDraft {
+            category_kind: Some(CategoryKind::Expense),
+            ..income
+        })
+        .is_err());
     }
 
     #[test]

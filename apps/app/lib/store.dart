@@ -121,6 +121,24 @@ class BudgetStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<List<PayeeRule>> listPayeeRules() async {
+    return api.payeeRules();
+  }
+
+  Future<void> deletePayeeRule(String id) async {
+    error = null;
+    notifyListeners();
+    try {
+      await api.deletePayeeRule(id);
+      error = null;
+    } on ApiException catch (err) {
+      error = err.message;
+    } catch (_) {
+      error = 'Cannot reach the server.';
+    }
+    notifyListeners();
+  }
+
   Future<List<BackupCopy>> listBackups() async {
     return api.backups();
   }
@@ -221,9 +239,6 @@ class BudgetStore extends ChangeNotifier {
     required Map<String, bool> carryOver,
   }) async {
     try {
-      if (fileSettings?.budgetType != type) {
-        fileSettings = await api.updateSettings({'budget_type': type});
-      }
       if (type == 'fifty_thirty_twenty' ||
           type == 'fifty_thirty_twenty_envelope' ||
           type == 'pay_yourself_first') {
@@ -241,7 +256,9 @@ class BudgetStore extends ChangeNotifier {
             categoryId = named.id;
           }
           if (categoryId == null) {
-            categoryId = (await api.createCategory(name: name, kind: 'expense')).id;
+            final created = await api.createCategory(name: name, kind: 'expense');
+            categoryId = created.id;
+            categories = [...categories, created];
           } else {
             final current = _categoryById(categoryId);
             if (current != null && current.name != name) {
@@ -256,7 +273,13 @@ class BudgetStore extends ChangeNotifier {
             'account_ids': rule['role'] == 'debt_paydown' ? rule['account_ids'] : <String>[],
           });
         }
+        if (fileSettings?.budgetType != type) {
+          fileSettings = await api.updateSettings({'budget_type': type});
+          categories = await api.categories();
+        }
         allocations = await api.replaceAllocations(payload);
+      } else if (fileSettings?.budgetType != type) {
+        fileSettings = await api.updateSettings({'budget_type': type});
       }
       if (type == 'envelope' || type == 'fifty_thirty_twenty_envelope') {
         for (final entry in carryOver.entries) {
@@ -295,13 +318,14 @@ class BudgetStore extends ChangeNotifier {
     return null;
   }
 
-  Future<void> addAccount(String name, String kind, int opening, {int? creditLimitCents}) async {
+  Future<void> addAccount(String name, String kind, int opening, {int? creditLimitCents, String? categoryId}) async {
     try {
       await api.createAccount(
         name: name,
         kind: kind,
         openingBalanceCents: opening,
         creditLimitCents: creditLimitCents,
+        categoryId: categoryId,
       );
       await refresh();
     } on ApiException catch (err) {
@@ -456,9 +480,10 @@ class BudgetStore extends ChangeNotifier {
     await refresh();
   }
 
-  Future<void> addSimplefin(String label, String accessUrl) async {
-    await api.createSimplefin(label: label, accessUrl: accessUrl);
+  Future<ImportResult> addSimplefin(String label, String setupToken) async {
+    final result = await api.createSimplefin(label: label, setupToken: setupToken);
     await refresh();
+    return result.import;
   }
 
   Future<void> addGocardless(String label, String secretId, String secretKey, String requisitionId) async {

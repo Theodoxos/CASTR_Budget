@@ -8,8 +8,10 @@ apps/app/.packages
 apps/app/android/
 apps/app/ios/
 **/*.iml
+data/*.db
 data/*.db-wal
 data/*.db-shm
+data/backups/
 **/__pycache__/
 **/.venv/
 *.pyc

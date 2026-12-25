@@ -1,3 +1,4 @@
+use base64::Engine;
 use budget_core::{parse_decimal_to_cents, unix_to_date, AccountKind, TxKind};
 use db::{Db, ImportReport, ImportRow, NewAccount};
 use serde::Deserialize;
@@ -28,6 +29,8 @@ struct SimplefinTransaction {
     amount: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    pending: bool,
 }
 
 #[derive(Deserialize)]
@@ -117,15 +120,22 @@ pub async fn fetch_remote(
     client: &reqwest::Client,
     provider: &str,
     secret: &str,
-) -> Result<Vec<RemoteAccount>, db::DbError> {
+) -> Result<(Vec<RemoteAccount>, u32), db::DbError> {
     match provider {
         "simplefin" => simplefin_accounts(client, secret).await,
-        "gocardless" => gocardless_accounts(client, secret).await,
+        "gocardless" => {
+            let accounts = gocardless_accounts(client, secret).await?;
+            Ok((accounts, 0))
+        }
         other => Err(db::DbError::Message(format!("unknown provider {other}"))),
     }
 }
 
-pub fn import_remote(database: &Db, accounts: Vec<RemoteAccount>) -> Result<ImportReport, db::DbError> {
+pub fn import_remote(
+    database: &Db,
+    accounts: Vec<RemoteAccount>,
+    extra_skipped: u32,
+) -> Result<ImportReport, db::DbError> {
     let mut rows = Vec::new();
     for account in accounts {
         let local = ensure_account(database, &account.external_id, &account.name, account.kind)?;
@@ -142,13 +152,116 @@ pub fn import_remote(database: &Db, accounts: Vec<RemoteAccount>) -> Result<Impo
             });
         }
     }
-    database.apply_import(&rows)
+    let mut report = database.apply_import(&rows)?;
+    report.skipped += extra_skipped;
+    Ok(report)
+}
+
+pub fn claim_url_from_setup_token(token: &str) -> Result<String, db::DbError> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(db::DbError::Message("a SimpleFIN setup token is required".into()));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    let decoded = decode_setup_token(trimmed)?;
+    let url = String::from_utf8(decoded)
+        .map_err(|_| db::DbError::Message("SimpleFIN setup token is not valid text".into()))?;
+    let url = url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(db::DbError::Message(
+            "SimpleFIN setup token did not contain a claim URL".into(),
+        ));
+    }
+    Ok(url.to_string())
+}
+
+pub async fn claim_access_url(client: &reqwest::Client, setup_token: &str) -> Result<String, db::DbError> {
+    let claim_url = claim_url_from_setup_token(setup_token)?;
+    let response = client
+        .post(&claim_url)
+        .send()
+        .await
+        .map_err(|err| db::DbError::Message(format!("SimpleFIN claim failed: {err}")))?;
+    if !response.status().is_success() {
+        return Err(db::DbError::Message(format!(
+            "SimpleFIN claim returned {}",
+            response.status()
+        )));
+    }
+    let access_url = response
+        .text()
+        .await
+        .map_err(|err| db::DbError::Message(format!("SimpleFIN claim was not readable: {err}")))?;
+    let access_url = access_url.trim();
+    if access_url.is_empty() {
+        return Err(db::DbError::Message("SimpleFIN claim returned an empty access URL".into()));
+    }
+    Ok(access_url.to_string())
+}
+
+fn decode_setup_token(token: &str) -> Result<Vec<u8>, db::DbError> {
+    let compact = token.replace(['\n', '\r', ' '], "");
+    let engines = [
+        base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+        base64::engine::general_purpose::STANDARD,
+    ];
+    for engine in engines {
+        if let Ok(bytes) = engine.decode(&compact) {
+            return Ok(bytes);
+        }
+    }
+    Err(db::DbError::Message("SimpleFIN setup token is not valid base64".into()))
+}
+
+fn remote_from_simplefin(body: SimplefinResponse) -> Result<(Vec<RemoteAccount>, u32), db::DbError> {
+    let mut accounts = Vec::new();
+    let mut skipped = 0;
+    for account in body.accounts {
+        let kind = kind_from_name(&account.name);
+        let mut transactions = Vec::new();
+        for transaction in account.transactions {
+            if transaction.pending {
+                continue;
+            }
+            let cents = parse_decimal_to_cents(&transaction.amount).map_err(db::DbError::from)?;
+            if cents == 0 {
+                continue;
+            }
+            if kind.is_debt() && cents > 0 {
+                skipped += 1;
+                continue;
+            }
+            let posted_on = unix_to_date(transaction.posted).map_err(db::DbError::from)?;
+            transactions.push(RemoteTransaction {
+                external_id: format!("simplefin:{}", transaction.id),
+                posted_on,
+                payee: if transaction.description.trim().is_empty() {
+                    "SimpleFIN".into()
+                } else {
+                    transaction.description
+                },
+                amount_cents: cents.abs(),
+                kind: TxKind::Expense,
+            });
+        }
+        accounts.push(RemoteAccount {
+            external_id: format!("simplefin:{}", account.id),
+            kind,
+            name: account.name,
+            transactions,
+        });
+    }
+    Ok((accounts, skipped))
 }
 
 async fn simplefin_accounts(
     client: &reqwest::Client,
     secret: &str,
-) -> Result<Vec<RemoteAccount>, db::DbError> {
+) -> Result<(Vec<RemoteAccount>, u32), db::DbError> {
     let parsed: SimplefinSecret = serde_json::from_str(secret)
         .map_err(|_| db::DbError::Message("SimpleFIN connection is missing an access URL".into()))?;
     let url = reqwest::Url::parse(parsed.access_url.trim())
@@ -181,36 +294,7 @@ async fn simplefin_accounts(
         .json()
         .await
         .map_err(|err| db::DbError::Message(format!("SimpleFIN response was not readable: {err}")))?;
-    let mut accounts = Vec::new();
-    for account in body.accounts {
-        let mut transactions = Vec::new();
-        for transaction in account.transactions {
-            let cents = parse_decimal_to_cents(&transaction.amount).map_err(db::DbError::from)?;
-            if cents == 0 {
-                continue;
-            }
-            let posted_on = unix_to_date(transaction.posted).map_err(db::DbError::from)?;
-            transactions.push(RemoteTransaction {
-                external_id: format!("simplefin:{}", transaction.id),
-                posted_on,
-                payee: if transaction.description.trim().is_empty() {
-                    "SimpleFIN".into()
-                } else {
-                    transaction.description
-                },
-                amount_cents: cents.abs(),
-                kind: if cents < 0 { TxKind::Expense } else { TxKind::Income },
-            });
-        }
-        let kind = kind_from_name(&account.name);
-        accounts.push(RemoteAccount {
-            external_id: format!("simplefin:{}", account.id),
-            name: account.name,
-            kind,
-            transactions,
-        });
-    }
-    Ok(accounts)
+    remote_from_simplefin(body)
 }
 
 async fn gocardless_accounts(
@@ -322,7 +406,7 @@ async fn gocardless_accounts(
                 posted_on,
                 payee,
                 amount_cents: cents.abs(),
-                kind: if cents < 0 { TxKind::Expense } else { TxKind::Income },
+                kind: TxKind::Expense,
             });
         }
         accounts.push(RemoteAccount {
@@ -350,6 +434,7 @@ fn ensure_account(
         opening_balance_cents: 0,
         external_id: Some(external_id.to_string()),
         credit_limit_cents: None,
+        category_id: None,
     })
 }
 
@@ -357,7 +442,14 @@ fn kind_from_name(name: &str) -> AccountKind {
     let lower = name.to_ascii_lowercase();
     if lower.contains("loan") || lower.contains("mortgage") {
         AccountKind::Loan
-    } else if lower.contains("credit") || lower.contains("card") {
+    } else if lower.contains("credit")
+        || lower.contains("card")
+        || lower.contains("visa")
+        || lower.contains("mastercard")
+        || lower.contains("amex")
+        || lower.contains("american express")
+        || lower.contains("discover")
+    {
         AccountKind::Credit
     } else if lower.contains("saving") {
         AccountKind::Savings
@@ -373,5 +465,108 @@ impl Default for AccountDetailsResponse {
         Self {
             account: AccountDetails::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_url_passes_through_https() {
+        let url = "https://bridge.example/simplefin/claim/abc";
+        assert_eq!(claim_url_from_setup_token(url).unwrap(), url);
+    }
+
+    #[test]
+    fn kind_from_name_treats_visa_as_credit() {
+        assert_eq!(kind_from_name("Chase Visa"), AccountKind::Credit);
+        assert_eq!(kind_from_name("Everyday Checking"), AccountKind::Checking);
+    }
+
+    #[test]
+    fn claim_url_decodes_url_safe_base64() {
+        let claim = "https://bridge.example/simplefin/claim/abc";
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claim.as_bytes());
+        assert_eq!(claim_url_from_setup_token(&token).unwrap(), claim);
+    }
+
+    #[test]
+    fn maps_simplefin_fixture_and_skips_pending() {
+        let body: SimplefinResponse = serde_json::from_str(
+            r#"{
+                "accounts": [
+                    {
+                        "id": "chk",
+                        "name": "Checking",
+                        "transactions": [
+                            {
+                                "id": "in1",
+                                "posted": 1704067200,
+                                "amount": "12.34",
+                                "description": "Payroll"
+                            },
+                            {
+                                "id": "pend",
+                                "posted": 1704153600,
+                                "amount": "-9.00",
+                                "description": "Pending coffee",
+                                "pending": true
+                            }
+                        ]
+                    },
+                    {
+                        "id": "sav",
+                        "name": "Savings",
+                        "transactions": [
+                            {
+                                "id": "out1",
+                                "posted": 1704067200,
+                                "amount": "-5.00",
+                                "description": ""
+                            }
+                        ]
+                    },
+                    {
+                        "id": "visa",
+                        "name": "Visa Credit",
+                        "transactions": [
+                            {
+                                "id": "buy",
+                                "posted": 1704067200,
+                                "amount": "-20.00",
+                                "description": "Store"
+                            },
+                            {
+                                "id": "pay",
+                                "posted": 1704153600,
+                                "amount": "20.00",
+                                "description": "Payment Thank You"
+                            }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (accounts, skipped) = remote_from_simplefin(body).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0].external_id, "simplefin:chk");
+        assert_eq!(accounts[0].kind, AccountKind::Checking);
+        assert_eq!(accounts[0].transactions.len(), 1);
+        assert_eq!(accounts[0].transactions[0].payee, "Payroll");
+        assert_eq!(accounts[0].transactions[0].amount_cents, 1234);
+        assert_eq!(accounts[0].transactions[0].kind, TxKind::Expense);
+        assert_eq!(accounts[0].transactions[0].posted_on, "2024-01-01");
+        assert_eq!(accounts[1].kind, AccountKind::Savings);
+        assert_eq!(accounts[1].transactions[0].payee, "SimpleFIN");
+        assert_eq!(accounts[1].transactions[0].amount_cents, 500);
+        assert_eq!(accounts[1].transactions[0].kind, TxKind::Expense);
+        assert_eq!(accounts[1].transactions[0].external_id, "simplefin:out1");
+        assert_eq!(accounts[2].kind, AccountKind::Credit);
+        assert_eq!(accounts[2].transactions.len(), 1);
+        assert_eq!(accounts[2].transactions[0].payee, "Store");
+        assert_eq!(accounts[2].transactions[0].kind, TxKind::Expense);
     }
 }

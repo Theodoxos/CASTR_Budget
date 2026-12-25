@@ -7,6 +7,7 @@ class Account {
     required this.balanceCents,
     this.creditLimitCents,
     this.closed = false,
+    this.categoryId,
   });
 
   final String id;
@@ -16,6 +17,7 @@ class Account {
   final int balanceCents;
   final int? creditLimitCents;
   final bool closed;
+  final String? categoryId;
 
   factory Account.fromJson(Map<String, dynamic> json) {
     return Account(
@@ -26,6 +28,7 @@ class Account {
       balanceCents: jsonInt(json['balance_cents']) ?? 0,
       creditLimitCents: jsonInt(json['credit_limit_cents']),
       closed: json['closed'] as bool? ?? false,
+      categoryId: json['category_id'] as String?,
     );
   }
 
@@ -180,6 +183,8 @@ class TransactionRecord {
   final String? counterpartyAccountId;
   final String note;
 
+  bool get needsCategory => kind == 'expense' && categoryId == null;
+
   factory TransactionRecord.fromJson(Map<String, dynamic> json) {
     return TransactionRecord(
       id: json['id'] as String,
@@ -236,6 +241,38 @@ class RecurringRule {
   }
 }
 
+class PayeeRule {
+  PayeeRule({
+    required this.id,
+    required this.matchText,
+    required this.kind,
+    this.categoryId,
+    this.categoryName,
+    this.counterpartyAccountId,
+    this.destAccountName,
+  });
+
+  final String id;
+  final String matchText;
+  final String kind;
+  final String? categoryId;
+  final String? categoryName;
+  final String? counterpartyAccountId;
+  final String? destAccountName;
+
+  factory PayeeRule.fromJson(Map<String, dynamic> json) {
+    return PayeeRule(
+      id: json['id'] as String,
+      matchText: json['match_text'] as String,
+      kind: json['kind'] as String,
+      categoryId: json['category_id'] as String?,
+      categoryName: json['category_name'] as String?,
+      counterpartyAccountId: json['counterparty_account_id'] as String?,
+      destAccountName: json['dest_account_name'] as String?,
+    );
+  }
+}
+
 class ImportResult {
   ImportResult({required this.added, required this.skipped, required this.errors});
 
@@ -245,8 +282,8 @@ class ImportResult {
 
   factory ImportResult.fromJson(Map<String, dynamic> json) {
     return ImportResult(
-      added: json['added'] as int,
-      skipped: json['skipped'] as int,
+      added: jsonInt(json['added']) ?? 0,
+      skipped: jsonInt(json['skipped']) ?? 0,
       errors: (json['errors'] as List<dynamic>? ?? []).map((item) => item.toString()).toList(),
     );
   }

@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use budget_core::{
     account_balance, advance_recurring_on, allocate_percentages, carry_forward, current_period, evaluate_rule,
-    month_shares, months_inclusive, nearest_percent, net_worth, parse_currency, parse_iso_date, parse_period,
-    period_bounds, today_iso, validate_transaction, AccountKind, Cadence, CategoryKind, CoreError, PlanRole,
-    TxDraft, TxEffect, TxKind, Weekday,
+    month_shares, months_inclusive, nearest_percent, net_worth, normalize_payee, parse_currency, parse_iso_date,
+    parse_period, period_bounds, today_iso, validate_transaction, AccountKind, Cadence, CategoryKind, CoreError,
+    PlanRole, TxDraft, TxEffect, TxKind, Weekday,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -50,6 +50,7 @@ pub struct Account {
     pub external_id: Option<String>,
     pub credit_limit_cents: Option<i64>,
     pub closed: bool,
+    pub category_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -283,6 +284,7 @@ pub struct NewAccount {
     pub opening_balance_cents: i64,
     pub external_id: Option<String>,
     pub credit_limit_cents: Option<i64>,
+    pub category_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +337,24 @@ pub struct ImportRow {
     pub category_id: Option<String>,
     pub counterparty_account_id: Option<String>,
     pub external_id: String,
+}
+
+#[allow(dead_code)]
+struct ImportMatch {
+    kind: TxKind,
+    category_id: Option<String>,
+    counterparty_account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PayeeRule {
+    pub id: String,
+    pub match_text: String,
+    pub kind: String,
+    pub category_id: Option<String>,
+    pub category_name: Option<String>,
+    pub counterparty_account_id: Option<String>,
+    pub dest_account_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -483,6 +503,24 @@ impl Db {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < 5 {
             self.migrate_v5()?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 6 {
+            self.migrate_v6()?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 7 {
+            self.migrate_v7()?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 8 {
+            self.migrate_v8()?;
         }
         Ok(())
     }
@@ -769,6 +807,118 @@ impl Db {
         Ok(())
     }
 
+    fn migrate_v6(&self) -> Result<(), DbError> {
+        let has_kind: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('import_matches') WHERE name = 'kind'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_kind == 0 {
+            self.conn.execute(
+                "ALTER TABLE import_matches ADD COLUMN kind TEXT NOT NULL DEFAULT 'expense'",
+                [],
+            )?;
+        }
+        let has_dest: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('import_matches') WHERE name = 'counterparty_account_id'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_dest == 0 {
+            self.conn.execute(
+                "ALTER TABLE import_matches ADD COLUMN counterparty_account_id TEXT REFERENCES accounts(id)",
+                [],
+            )?;
+        }
+        self.conn.execute_batch(
+            "
+            DELETE FROM import_matches
+            WHERE id NOT IN (
+                SELECT MIN(id) FROM import_matches GROUP BY match_text COLLATE NOCASE
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS import_matches_text ON import_matches(match_text COLLATE NOCASE);
+            PRAGMA user_version = 6;
+            ",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_v7(&self) -> Result<(), DbError> {
+        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+        self.conn.execute_batch(
+            "
+            CREATE TABLE transactions_v7 (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id),
+                posted_on TEXT NOT NULL,
+                payee_id TEXT NOT NULL REFERENCES payees(id),
+                amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+                kind TEXT NOT NULL CHECK (kind IN ('income','expense','transfer','debt_payment','ignore')),
+                category_id TEXT REFERENCES categories(id),
+                counterparty_account_id TEXT REFERENCES accounts(id),
+                note TEXT NOT NULL DEFAULT '',
+                imported_payee TEXT,
+                external_id TEXT,
+                cleared INTEGER NOT NULL DEFAULT 0,
+                reconciled INTEGER NOT NULL DEFAULT 0 CHECK (reconciled = 0 OR cleared = 1),
+                schedule_id TEXT,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO transactions_v7 (
+                id, account_id, posted_on, payee_id, amount_cents, kind, category_id,
+                counterparty_account_id, note, imported_payee, external_id, cleared, reconciled,
+                schedule_id, created_at
+            )
+            SELECT id, account_id, posted_on, payee_id, amount_cents, kind, category_id,
+                   counterparty_account_id, note, imported_payee, external_id, cleared, reconciled,
+                   schedule_id, created_at
+            FROM transactions;
+            DROP TABLE transactions;
+            ALTER TABLE transactions_v7 RENAME TO transactions;
+            CREATE INDEX transactions_posted_on ON transactions(posted_on);
+            CREATE INDEX transactions_account ON transactions(account_id);
+            CREATE UNIQUE INDEX transactions_external_id
+                ON transactions(external_id) WHERE external_id IS NOT NULL;
+
+            CREATE TABLE recurring_v7 (
+                id TEXT PRIMARY KEY,
+                payee_id TEXT NOT NULL REFERENCES payees(id),
+                account_id TEXT NOT NULL REFERENCES accounts(id),
+                counterparty_account_id TEXT REFERENCES accounts(id),
+                category_id TEXT REFERENCES categories(id),
+                amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+                kind TEXT NOT NULL CHECK (kind IN ('income','expense','transfer','debt_payment','ignore')),
+                cadence TEXT NOT NULL CHECK (cadence IN ('daily','weekly','monthly')),
+                day_of_month INTEGER,
+                next_on TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT INTO recurring_v7 (
+                id, payee_id, account_id, counterparty_account_id, category_id,
+                amount_cents, kind, cadence, day_of_month, next_on, active
+            )
+            SELECT id, payee_id, account_id, counterparty_account_id, category_id,
+                   amount_cents, kind, cadence, day_of_month, next_on, active
+            FROM recurring_rules;
+            DROP TABLE recurring_rules;
+            ALTER TABLE recurring_v7 RENAME TO recurring_rules;
+            PRAGMA user_version = 7;
+            ",
+        )?;
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(())
+    }
+
+    fn migrate_v8(&self) -> Result<(), DbError> {
+        self.conn.execute_batch(
+            "
+            ALTER TABLE accounts ADD COLUMN category_id TEXT REFERENCES categories(id);
+            PRAGMA user_version = 8;
+            ",
+        )?;
+        Ok(())
+    }
+
     pub fn settings(&self) -> Result<Settings, DbError> {
         self.conn
             .query_row(
@@ -974,7 +1124,7 @@ impl Db {
 
     pub fn list_accounts(&self) -> Result<Vec<Account>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed
+            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id
              FROM accounts ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], map_account)?;
@@ -990,6 +1140,7 @@ impl Db {
             ));
         }
         let credit_limit_cents = validate_credit_limit(kind, new.credit_limit_cents)?;
+        let category_id = self.resolve_loan_category(kind, Some(new.category_id), None)?;
         let account = Account {
             id: id(),
             name,
@@ -998,10 +1149,11 @@ impl Db {
             external_id: new.external_id,
             credit_limit_cents,
             closed: false,
+            category_id,
         };
         self.conn.execute(
-            "INSERT INTO accounts (id, name, kind, opening_balance_cents, external_id, credit_limit_cents, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO accounts (id, name, kind, opening_balance_cents, external_id, credit_limit_cents, created_at, category_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 account.id,
                 account.name,
@@ -1009,7 +1161,8 @@ impl Db {
                 account.opening_balance_cents,
                 account.external_id,
                 account.credit_limit_cents,
-                now_stamp()
+                now_stamp(),
+                account.category_id
             ],
         )?;
         Ok(account)
@@ -1022,6 +1175,8 @@ impl Db {
         opening_balance_cents: Option<i64>,
         credit_limit_cents: Option<Option<i64>>,
         closed: Option<bool>,
+        kind: Option<String>,
+        category_id: Option<Option<String>>,
     ) -> Result<Account, DbError> {
         let current = self.account(account_id)?;
         let name = match name {
@@ -1029,29 +1184,201 @@ impl Db {
             None => current.name,
         };
         let opening = opening_balance_cents.unwrap_or(current.opening_balance_cents);
-        let kind = AccountKind::parse(&current.kind)?;
+        let kind = match kind {
+            Some(value) => AccountKind::parse(&value)?,
+            None => AccountKind::parse(&current.kind)?,
+        };
         if kind.is_debt() && opening < 0 {
             return Err(DbError::Message(
                 "a debt account's opening balance is the amount owed and cannot be negative".into(),
             ));
         }
-        let credit_limit = match credit_limit_cents {
-            Some(value) => validate_credit_limit(kind, value)?,
-            None => current.credit_limit_cents,
+        if kind.as_str() != current.kind {
+            self.assert_kind_fits_account(account_id, kind)?;
+        }
+        let credit_limit = if !matches!(kind, AccountKind::Credit) {
+            None
+        } else {
+            match credit_limit_cents {
+                Some(value) => validate_credit_limit(kind, value)?,
+                None => current.credit_limit_cents,
+            }
         };
         let closed = closed.unwrap_or(current.closed);
+        let category_id = self.resolve_loan_category(kind, category_id, current.category_id)?;
         self.conn.execute(
-            "UPDATE accounts SET name = ?1, opening_balance_cents = ?2, credit_limit_cents = ?3, closed = ?4 WHERE id = ?5",
-            params![name, opening, credit_limit, if closed { 1 } else { 0 }, account_id],
+            "UPDATE accounts SET name = ?1, kind = ?2, opening_balance_cents = ?3, credit_limit_cents = ?4, closed = ?5, category_id = ?6 WHERE id = ?7",
+            params![name, kind.as_str(), opening, credit_limit, if closed { 1 } else { 0 }, category_id, account_id],
         )?;
         self.account(account_id)
+    }
+
+    fn assert_kind_fits_account(&self, account_id: &str, new_kind: AccountKind) -> Result<(), DbError> {
+        for tx in self.list_transactions(None, None)? {
+            let is_source = tx.account_id == account_id;
+            let is_dest = tx.counterparty_account_id.as_deref() == Some(account_id);
+            if !is_source && !is_dest {
+                continue;
+            }
+            let source = self.account(&tx.account_id)?;
+            let dest = match &tx.counterparty_account_id {
+                Some(id) => Some(self.account(id)?),
+                None => None,
+            };
+            let source_kind = if is_source {
+                new_kind
+            } else {
+                AccountKind::parse(&source.kind)?
+            };
+            let dest_kind = dest
+                .as_ref()
+                .map(|item| {
+                    if is_dest {
+                        Ok(new_kind)
+                    } else {
+                        AccountKind::parse(&item.kind)
+                    }
+                })
+                .transpose()?;
+            let category = match &tx.category_id {
+                Some(id) => Some(self.category(id)?),
+                None => None,
+            };
+            validate_transaction(&TxDraft {
+                kind: TxKind::parse(&tx.kind)?,
+                amount_cents: tx.amount_cents,
+                source_kind,
+                dest_kind,
+                category_kind: category
+                    .as_ref()
+                    .map(|item| CategoryKind::parse(&item.kind))
+                    .transpose()?,
+                require_category: false,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn resolve_loan_category(
+        &self,
+        kind: AccountKind,
+        requested: Option<Option<String>>,
+        current: Option<String>,
+    ) -> Result<Option<String>, DbError> {
+        if kind != AccountKind::Loan {
+            if matches!(requested, Some(Some(_))) {
+                return Err(DbError::Message(
+                    "only a loan can count toward a category".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        let value = match requested {
+            Some(value) => value,
+            None => current,
+        };
+        let Some(category_id) = value else {
+            return Ok(None);
+        };
+        self.assert_spending_leaf(&category_id)?;
+        Ok(Some(category_id))
+    }
+
+    fn assert_spending_leaf(&self, category_id: &str) -> Result<(), DbError> {
+        let category = self.category(category_id)?;
+        if category.kind != "expense" {
+            return Err(DbError::Message(
+                "a loan can only count toward an expense category".into(),
+            ));
+        }
+        let as_rule: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM allocation_rules WHERE category_id = ?1",
+            [category_id],
+            |row| row.get(0),
+        )?;
+        if as_rule > 0 {
+            return Err(DbError::Message(
+                "pick a Needs or Wants subcategory".into(),
+            ));
+        }
+        if let Some(parent_id) = &category.budget_category_id {
+            let role: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT role FROM allocation_rules WHERE category_id = ?1",
+                    [parent_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if role.as_deref() == Some("savings") {
+                return Err(DbError::Message(
+                    "a loan cannot count toward Savings".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolved_transaction_dest(
+        &self,
+        kind: TxKind,
+        source_id: &str,
+        dest: Option<&Account>,
+        category_id: Option<&str>,
+        dest_allowed: bool,
+    ) -> Result<Option<String>, DbError> {
+        match kind {
+            TxKind::Transfer | TxKind::DebtPayment => {
+                let dest = dest.ok_or_else(|| {
+                    DbError::Message("a transfer needs a destination account".into())
+                })?;
+                if dest.id == source_id {
+                    return Err(DbError::Message(
+                        "the source and destination must be different accounts".into(),
+                    ));
+                }
+                Ok(Some(dest.id.clone()))
+            }
+            TxKind::Expense => {
+                let Some(dest) = dest else {
+                    return Ok(None);
+                };
+                if !dest_allowed {
+                    return Err(DbError::Message("a split cannot pay a loan".into()));
+                }
+                if dest.id == source_id {
+                    return Err(DbError::Message(
+                        "the source and destination must be different accounts".into(),
+                    ));
+                }
+                if dest.kind != AccountKind::Loan.as_str() {
+                    return Err(DbError::Message(
+                        "an expense can only pay a loan account".into(),
+                    ));
+                }
+                match dest.category_id.as_deref() {
+                    Some(linked) if Some(linked) == category_id => Ok(Some(dest.id.clone())),
+                    Some(_) => Err(DbError::Message(
+                        "that loan is not linked to this category".into(),
+                    )),
+                    None => Err(DbError::Message(
+                        "link the loan to a category first".into(),
+                    )),
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn delete_account(&self, account_id: &str) -> Result<Option<Account>, DbError> {
         let _ = self.account(account_id)?;
         if self.account_in_use(account_id)? {
-            return Ok(Some(self.update_account(account_id, None, None, None, Some(true))?));
+            return Ok(Some(self.update_account(account_id, None, None, None, Some(true), None, None)?));
         }
+        self.conn.execute(
+            "UPDATE import_matches SET counterparty_account_id = NULL WHERE counterparty_account_id = ?1",
+            [account_id],
+        )?;
         self.conn
             .execute("DELETE FROM accounts WHERE id = ?1", [account_id])?;
         Ok(None)
@@ -1080,7 +1407,7 @@ impl Db {
     pub fn account(&self, account_id: &str) -> Result<Account, DbError> {
         self.conn
             .query_row(
-                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed FROM accounts WHERE id = ?1",
+                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id FROM accounts WHERE id = ?1",
                 [account_id],
                 map_account,
             )
@@ -1092,7 +1419,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed FROM accounts WHERE external_id = ?1",
+                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id FROM accounts WHERE external_id = ?1",
                 [external_id],
                 map_account,
             )
@@ -1101,7 +1428,7 @@ impl Db {
 
     pub fn account_by_name(&self, name: &str) -> Result<Option<Account>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed
+            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id
              FROM accounts WHERE name = ?1 COLLATE NOCASE",
         )?;
         let rows = stmt
@@ -1126,6 +1453,11 @@ impl Db {
 
     pub fn create_category(&self, new: NewCategory) -> Result<Category, DbError> {
         let name = require_name(&new.name)?;
+        if self.category_by_name(&name)?.is_some() {
+            return Err(DbError::Message(format!(
+                "a category named {name} already exists"
+            )));
+        }
         let kind = CategoryKind::parse(&new.kind)?;
         let carry_over = kind == CategoryKind::Expense
             && uses_envelope_carry(self.settings()?.budget_type.as_deref());
@@ -1206,6 +1538,10 @@ impl Db {
         )?;
         tx.execute(
             "UPDATE import_matches SET category_id = NULL WHERE category_id = ?1",
+            [category_id],
+        )?;
+        tx.execute(
+            "UPDATE accounts SET category_id = NULL WHERE category_id = ?1",
             [category_id],
         )?;
         tx.execute(
@@ -1392,7 +1728,9 @@ impl Db {
     }
 
     pub fn create_transaction(&self, new: NewTransaction) -> Result<Transaction, DbError> {
-        self.insert_transaction(&new, None)
+        let transaction = self.insert_transaction(&new, None)?;
+        self.remember_payee_rule(&transaction, None)?;
+        Ok(transaction)
     }
 
     fn insert_transaction(
@@ -1434,7 +1772,10 @@ impl Db {
                 .transpose()?,
             require_category: new.require_category,
         })?;
-        let mut category_id = category.map(|item| item.id);
+        let mut category_id = match kind {
+            TxKind::Expense => category.map(|item| item.id),
+            _ => None,
+        };
         let splits = self.validated_splits(kind, new.amount_cents, &new.splits)?;
         if !splits.is_empty() {
             if category_id.is_some() {
@@ -1444,6 +1785,13 @@ impl Db {
             }
             category_id = None;
         }
+        let dest_id = self.resolved_transaction_dest(
+            kind,
+            &source.id,
+            dest.as_ref(),
+            category_id.as_deref(),
+            splits.is_empty(),
+        )?;
         let payee_id = self.ensure_payee(&payee)?;
         let transaction_id = existing_id.unwrap_or_else(id);
         self.conn.execute(
@@ -1459,7 +1807,7 @@ impl Db {
                 new.amount_cents,
                 kind.as_str(),
                 category_id,
-                dest.map(|item| item.id),
+                dest_id,
                 new.note,
                 new.external_id,
                 now_stamp()
@@ -1476,6 +1824,9 @@ impl Db {
         posted_on: Option<String>,
         note: Option<String>,
         category_id: Option<Option<String>>,
+        kind: Option<String>,
+        counterparty_account_id: Option<Option<String>>,
+        match_rule: Option<String>,
     ) -> Result<Transaction, DbError> {
         let current = self.transaction(transaction_id)?;
         let payee = match payee {
@@ -1485,21 +1836,35 @@ impl Db {
         let posted_on = posted_on.unwrap_or(current.posted_on);
         parse_iso_date(&posted_on)?;
         let note = note.unwrap_or(current.note);
-        let category_id = match category_id {
-            Some(value) => value,
-            None => current.category_id,
+        let kind = match kind {
+            Some(value) => TxKind::parse(&value)?,
+            None => TxKind::parse(&current.kind)?,
         };
-        let kind = TxKind::parse(&current.kind)?;
+        if !current.splits.is_empty() && !matches!(kind, TxKind::Expense) {
+            return Err(DbError::Message(
+                "a split transaction can only stay an expense".into(),
+            ));
+        }
         let source = self.account(&current.account_id)?;
-        let dest = match &current.counterparty_account_id {
+        let requested_dest = match counterparty_account_id {
+            Some(value) => value,
+            None => current.counterparty_account_id.clone(),
+        };
+        let dest = match &requested_dest {
             Some(account_id) => Some(self.account(account_id)?),
             None => None,
+        };
+        let category_id = match kind {
+            TxKind::Expense if current.splits.is_empty() => match category_id {
+                Some(value) => value,
+                None => current.category_id,
+            },
+            _ => None,
         };
         let category = match &category_id {
             Some(value) => Some(self.category(value)?),
             None => None,
         };
-        let require_category = false;
         validate_transaction(&TxDraft {
             kind,
             amount_cents: current.amount_cents,
@@ -1512,23 +1877,34 @@ impl Db {
                 .as_ref()
                 .map(|item| CategoryKind::parse(&item.kind))
                 .transpose()?,
-            require_category,
+            require_category: false,
         })?;
-        let stored_category = if matches!(kind, TxKind::Transfer | TxKind::DebtPayment | TxKind::Income)
-            || !current.splits.is_empty()
-        {
-            None
-        } else {
-            category_id
-        };
+        let dest_id = self.resolved_transaction_dest(
+            kind,
+            &source.id,
+            dest.as_ref(),
+            category_id.as_deref(),
+            current.splits.is_empty(),
+        )?;
         let payee_id = self.ensure_payee(&payee)?;
         self.conn.execute(
             "UPDATE transactions
-             SET payee_id = ?1, posted_on = ?2, note = ?3, category_id = ?4
-             WHERE id = ?5",
-            params![payee_id, posted_on, note, stored_category, transaction_id],
+             SET payee_id = ?1, posted_on = ?2, note = ?3, category_id = ?4, kind = ?5,
+                 counterparty_account_id = ?6
+             WHERE id = ?7",
+            params![
+                payee_id,
+                posted_on,
+                note,
+                category_id,
+                kind.as_str(),
+                dest_id,
+                transaction_id
+            ],
         )?;
-        self.transaction(transaction_id)
+        let transaction = self.transaction(transaction_id)?;
+        self.remember_payee_rule(&transaction, match_rule.as_deref())?;
+        Ok(transaction)
     }
 
     pub fn delete_transaction(&self, transaction_id: &str) -> Result<(), DbError> {
@@ -1585,8 +1961,8 @@ impl Db {
                 payee: row.payee.clone(),
                 amount_cents: row.amount_cents,
                 kind: row.kind.as_str().to_string(),
-                category_id: row.category_id.clone(),
-                counterparty_account_id: row.counterparty_account_id.clone(),
+                category_id: None,
+                counterparty_account_id: None,
                 note: String::new(),
                 external_id: Some(row.external_id.clone()),
                 require_category: false,
@@ -1649,22 +2025,17 @@ impl Db {
         if let Some(category_id) = &stored_category {
             self.category(category_id)?;
         }
-        let counterparty_account_id = match kind {
-            TxKind::Transfer | TxKind::DebtPayment => {
-                let dest = new
-                    .counterparty_account_id
-                    .as_ref()
-                    .ok_or_else(|| DbError::Message("a transfer needs a destination account".into()))?;
-                if dest == &new.account_id {
-                    return Err(DbError::Message(
-                        "the source and destination must be different accounts".into(),
-                    ));
-                }
-                self.account(dest)?;
-                Some(dest.clone())
-            }
-            _ => None,
+        let dest = match &new.counterparty_account_id {
+            Some(account_id) => Some(self.account(account_id)?),
+            None => None,
         };
+        let counterparty_account_id = self.resolved_transaction_dest(
+            kind,
+            &new.account_id,
+            dest.as_ref(),
+            stored_category.as_deref(),
+            true,
+        )?;
         let day_of_month = match cadence {
             Cadence::Monthly => Some(
                 new.day_of_month
@@ -1728,22 +2099,17 @@ impl Db {
         if let Some(category_id) = &stored_category {
             self.category(category_id)?;
         }
-        let counterparty_account_id = match kind {
-            TxKind::Transfer | TxKind::DebtPayment => {
-                let dest = new
-                    .counterparty_account_id
-                    .as_ref()
-                    .ok_or_else(|| DbError::Message("a transfer needs a destination account".into()))?;
-                if dest == &new.account_id {
-                    return Err(DbError::Message(
-                        "the source and destination must be different accounts".into(),
-                    ));
-                }
-                self.account(dest)?;
-                Some(dest.clone())
-            }
-            _ => None,
+        let dest = match &new.counterparty_account_id {
+            Some(account_id) => Some(self.account(account_id)?),
+            None => None,
         };
+        let counterparty_account_id = self.resolved_transaction_dest(
+            kind,
+            &new.account_id,
+            dest.as_ref(),
+            stored_category.as_deref(),
+            true,
+        )?;
         let day_of_month = match cadence {
             Cadence::Monthly => Some(
                 new.day_of_month
@@ -2017,6 +2383,7 @@ impl Db {
             opening_balance_cents,
             external_id: None,
             credit_limit_cents,
+            category_id: None,
         })
     }
 
@@ -2334,6 +2701,251 @@ impl Db {
         })
     }
 
+    #[allow(dead_code)]
+    fn apply_payee_rule(
+        &self,
+        row: &ImportRow,
+    ) -> (TxKind, Option<String>, Option<String>) {
+        let Ok(Some(rule)) = self.lookup_import_match(&row.payee) else {
+            return (
+                row.kind,
+                row.category_id.clone(),
+                row.counterparty_account_id.clone(),
+            );
+        };
+        if rule.counterparty_account_id.as_deref() == Some(row.account_id.as_str()) {
+            return (
+                row.kind,
+                row.category_id.clone(),
+                row.counterparty_account_id.clone(),
+            );
+        }
+        let category_id = match rule.kind {
+            TxKind::Expense => rule.category_id.or_else(|| row.category_id.clone()),
+            _ => None,
+        };
+        let counterparty_account_id = match rule.kind {
+            TxKind::Transfer | TxKind::DebtPayment | TxKind::Expense => rule
+                .counterparty_account_id
+                .or_else(|| row.counterparty_account_id.clone()),
+            _ => None,
+        };
+        (rule.kind, category_id, counterparty_account_id)
+    }
+
+    #[allow(dead_code)]
+    fn lookup_import_match(&self, payee: &str) -> Result<Option<ImportMatch>, DbError> {
+        let haystack = payee.to_lowercase();
+        let normalized = normalize_payee(payee);
+        if haystack.trim().is_empty() && normalized.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT match_text, kind, category_id, counterparty_account_id FROM import_matches",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut best: Option<ImportMatch> = None;
+        let mut best_len = 0usize;
+        for row in rows {
+            let (match_text, kind, category_id, counterparty_account_id) = row?;
+            let needle = match_text.trim().to_lowercase();
+            if needle.is_empty() {
+                continue;
+            }
+            let hit = haystack.contains(&needle) || normalized.contains(&needle);
+            if hit && needle.len() >= best_len {
+                best_len = needle.len();
+                best = Some(ImportMatch {
+                    kind: TxKind::parse(&kind)?,
+                    category_id,
+                    counterparty_account_id,
+                });
+            }
+        }
+        Ok(best)
+    }
+
+    fn remember_payee_rule(&self, transaction: &Transaction, match_rule: Option<&str>) -> Result<(), DbError> {
+        if !transaction.splits.is_empty() {
+            return Ok(());
+        }
+        let key = match match_rule {
+            Some(text) if !text.trim().is_empty() => text.trim().to_string(),
+            _ => normalize_payee(&transaction.payee),
+        };
+        if key.is_empty() {
+            return Ok(());
+        }
+        let kind = TxKind::parse(&transaction.kind)?;
+        let payee_id = self.ensure_payee(&transaction.payee)?;
+        let category_id = match kind {
+            TxKind::Expense => transaction.category_id.clone(),
+            _ => None,
+        };
+        let dest_id = match kind {
+            TxKind::Transfer | TxKind::DebtPayment | TxKind::Expense => {
+                transaction.counterparty_account_id.clone()
+            }
+            _ => None,
+        };
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM import_matches WHERE match_text = ?1 COLLATE NOCASE",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(match_id) = existing {
+            self.conn.execute(
+                "UPDATE import_matches
+                 SET payee_id = ?1, category_id = ?2, kind = ?3, counterparty_account_id = ?4
+                 WHERE id = ?5",
+                params![payee_id, category_id, kind.as_str(), dest_id, match_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO import_matches (
+                    id, match_text, payee_id, category_id, kind, counterparty_account_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id(), key, payee_id, category_id, kind.as_str(), dest_id],
+            )?;
+        }
+        self.backfill_blank_payees(transaction, &key, kind, category_id, dest_id)
+    }
+
+    pub fn list_payee_rules(&self) -> Result<Vec<PayeeRule>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.match_text, m.kind, m.category_id, c.name,
+                    m.counterparty_account_id, a.name
+             FROM import_matches m
+             LEFT JOIN categories c ON c.id = m.category_id
+             LEFT JOIN accounts a ON a.id = m.counterparty_account_id
+             ORDER BY m.match_text COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PayeeRule {
+                id: row.get(0)?,
+                match_text: row.get(1)?,
+                kind: row.get(2)?,
+                category_id: row.get(3)?,
+                category_name: row.get(4)?,
+                counterparty_account_id: row.get(5)?,
+                dest_account_name: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn delete_payee_rule(&self, id: &str) -> Result<(), DbError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM import_matches WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(DbError::Message("rule not found".into()));
+        }
+        Ok(())
+    }
+
+    fn backfill_blank_payees(
+        &self,
+        source: &Transaction,
+        match_text: &str,
+        kind: TxKind,
+        category_id: Option<String>,
+        dest_id: Option<String>,
+    ) -> Result<(), DbError> {
+        let needle = match_text.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, p.name, t.account_id, t.amount_cents
+             FROM transactions t
+             JOIN payees p ON p.id = t.payee_id
+             WHERE t.id != ?1
+               AND t.category_id IS NULL
+               AND t.counterparty_account_id IS NULL
+               AND t.kind = 'expense'
+               AND t.id NOT IN (SELECT transaction_id FROM transaction_splits)",
+        )?;
+        let rows = stmt.query_map([&source.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut targets = Vec::new();
+        for row in rows {
+            let (id, payee, account_id, amount_cents) = row?;
+            let haystack = payee.to_lowercase();
+            if haystack.contains(&needle) || normalize_payee(&payee).contains(&needle) {
+                targets.push((id, account_id, amount_cents));
+            }
+        }
+        for (id, account_id, amount_cents) in targets {
+            let _ = self.recast_blank_import(&id, &account_id, amount_cents, kind, category_id.clone(), dest_id.clone());
+        }
+        Ok(())
+    }
+
+    fn recast_blank_import(
+        &self,
+        transaction_id: &str,
+        account_id: &str,
+        amount_cents: i64,
+        kind: TxKind,
+        category_id: Option<String>,
+        dest_id: Option<String>,
+    ) -> Result<(), DbError> {
+        if dest_id.as_deref() == Some(account_id) {
+            return Ok(());
+        }
+        let source = self.account(account_id)?;
+        let dest = match &dest_id {
+            Some(dest_id) => Some(self.account(dest_id)?),
+            None => None,
+        };
+        let stored_category = match kind {
+            TxKind::Expense => category_id,
+            _ => None,
+        };
+        let category = match &stored_category {
+            Some(value) => Some(self.category(value)?),
+            None => None,
+        };
+        validate_transaction(&TxDraft {
+            kind,
+            amount_cents,
+            source_kind: AccountKind::parse(&source.kind)?,
+            dest_kind: dest
+                .as_ref()
+                .map(|item| AccountKind::parse(&item.kind))
+                .transpose()?,
+            category_kind: category
+                .as_ref()
+                .map(|item| CategoryKind::parse(&item.kind))
+                .transpose()?,
+            require_category: false,
+        })?;
+        self.conn.execute(
+            "UPDATE transactions
+             SET kind = ?1, category_id = ?2, counterparty_account_id = ?3
+             WHERE id = ?4",
+            params![kind.as_str(), stored_category, dest_id, transaction_id],
+        )?;
+        Ok(())
+    }
+
     fn ensure_payee(&self, name: &str) -> Result<String, DbError> {
         let name = require_name(name)?;
         if let Some(existing) = self.payee_by_name(&name)? {
@@ -2605,7 +3217,7 @@ impl Db {
                     t.counterparty_account_id, t.note, t.external_id
              FROM transactions t
              JOIN payees p ON p.id = t.payee_id
-             WHERE t.kind IN ('income', 'expense')
+             WHERE t.kind = 'expense'
                AND t.category_id IS NULL
                AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = t.id)
              ORDER BY t.posted_on, t.created_at",
@@ -3226,6 +3838,7 @@ fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         external_id: row.get(4)?,
         credit_limit_cents: row.get(5)?,
         closed: row.get::<_, i64>(6)? == 1,
+        category_id: row.get(7)?,
     })
 }
 
@@ -3325,6 +3938,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let groceries = db
@@ -3358,6 +3972,479 @@ mod tests {
     }
 
     #[test]
+    fn recast_expense_to_transfer_moves_money_without_spending() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 10_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let savings = db
+            .create_account(NewAccount {
+                name: "Savings".into(),
+                kind: "savings".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let groceries = db
+            .create_category(NewCategory {
+                name: "Groceries".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.set_budget("2026-12", &[(groceries.id.clone(), 20000)])
+            .unwrap();
+        let tx = db
+            .create_transaction(NewTransaction {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-08".into(),
+                payee: "Transfer to savings".into(),
+                amount_cents: 2500,
+                kind: "expense".into(),
+                category_id: Some(groceries.id.clone()),
+                counterparty_account_id: None,
+                note: String::new(),
+                external_id: None,
+                require_category: false,
+                splits: Vec::new(),
+            })
+            .unwrap();
+        db.update_transaction(
+            &tx.id,
+            None,
+            None,
+            None,
+            None,
+            Some("transfer".into()),
+            Some(Some(savings.id.clone())),
+            None,
+        )
+        .unwrap();
+        let updated = db.transaction(&tx.id).unwrap();
+        assert_eq!(updated.kind, "transfer");
+        assert_eq!(updated.category_id, None);
+        assert_eq!(updated.counterparty_account_id.as_deref(), Some(savings.id.as_str()));
+        let lines = db.budget("2026-12").unwrap();
+        let line = lines.iter().find(|line| line.category_id == groceries.id).unwrap();
+        assert_eq!(line.actual_cents, 0);
+        let balances = db.balances().unwrap();
+        let checking_balance = balances.iter().find(|(account, _)| account.id == checking.id).unwrap().1;
+        let savings_balance = balances.iter().find(|(account, _)| account.id == savings.id).unwrap().1;
+        assert_eq!(checking_balance, 7500);
+        assert_eq!(savings_balance, 2500);
+    }
+
+    #[test]
+    fn recast_to_transfer_requires_a_destination() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let tx = db
+            .create_transaction(NewTransaction {
+                account_id: checking.id,
+                posted_on: "2026-12-08".into(),
+                payee: "Move".into(),
+                amount_cents: 100,
+                kind: "expense".into(),
+                category_id: None,
+                counterparty_account_id: None,
+                note: String::new(),
+                external_id: None,
+                require_category: false,
+                splits: Vec::new(),
+            })
+            .unwrap();
+        let err = db
+            .update_transaction(&tx.id, None, None, None, None, Some("transfer".into()), None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("destination"));
+    }
+
+    #[test]
+    fn import_does_not_apply_a_learned_payee_category() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let dining = db
+            .create_category(NewCategory {
+                name: "Dining".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: checking.id.clone(),
+            posted_on: "2026-12-01".into(),
+            payee: "Starbucks".into(),
+            amount_cents: 500,
+            kind: "expense".into(),
+            category_id: Some(dining.id.clone()),
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: None,
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        let report = db
+            .apply_import(&[ImportRow {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-08".into(),
+                payee: "STARBUCKS #1234".into(),
+                amount_cents: 650,
+                kind: TxKind::Expense,
+                category_id: None,
+                counterparty_account_id: None,
+                external_id: "simplefin:sb2".into(),
+            }])
+            .unwrap();
+        assert_eq!(report.added, 1);
+        let imported = db
+            .list_transactions(None, None)
+            .unwrap()
+            .into_iter()
+            .find(|tx| tx.external_id.as_deref() == Some("simplefin:sb2"))
+            .unwrap();
+        assert_eq!(imported.payee, "STARBUCKS #1234");
+        assert_eq!(imported.category_id, None);
+        assert_eq!(imported.kind, "expense");
+    }
+
+    #[test]
+    fn contains_match_rule_categorizes_varying_payees() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let investing = db
+            .create_category(NewCategory {
+                name: "Investing".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        let first = db
+            .create_transaction(NewTransaction {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-01".into(),
+                payee: "Coinbase 2026-12-01 BTC".into(),
+                amount_cents: 1000,
+                kind: "expense".into(),
+                category_id: Some(investing.id.clone()),
+                counterparty_account_id: None,
+                note: String::new(),
+                external_id: Some("simplefin:cb1".into()),
+                require_category: false,
+                splits: Vec::new(),
+            })
+            .unwrap();
+        db.update_transaction(
+            &first.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Coinbase".into()),
+        )
+        .unwrap();
+        db.apply_import(&[
+            ImportRow {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-02".into(),
+                payee: "Coinbase 2026-12-02 ETH".into(),
+                amount_cents: 800,
+                kind: TxKind::Expense,
+                category_id: None,
+                counterparty_account_id: None,
+                external_id: "simplefin:cb2".into(),
+            },
+            ImportRow {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-03".into(),
+                payee: "COINBASE PRO".into(),
+                amount_cents: 500,
+                kind: TxKind::Expense,
+                category_id: None,
+                counterparty_account_id: None,
+                external_id: "simplefin:cb3".into(),
+            },
+        ])
+        .unwrap();
+        let txs = db.list_transactions(None, None).unwrap();
+        let second = txs.iter().find(|tx| tx.external_id.as_deref() == Some("simplefin:cb2")).unwrap();
+        let third = txs.iter().find(|tx| tx.external_id.as_deref() == Some("simplefin:cb3")).unwrap();
+        assert_eq!(second.category_id, None);
+        assert_eq!(third.category_id, None);
+        let rules = db.list_payee_rules().unwrap();
+        let coinbase = rules
+            .iter()
+            .find(|rule| rule.match_text == "Coinbase")
+            .unwrap();
+        assert_eq!(coinbase.kind, "expense");
+        assert_eq!(coinbase.category_name.as_deref(), Some("Investing"));
+        db.delete_payee_rule(&coinbase.id).unwrap();
+        assert!(db
+            .list_payee_rules()
+            .unwrap()
+            .iter()
+            .all(|rule| rule.match_text != "Coinbase"));
+    }
+
+    #[test]
+    fn import_leaves_an_unknown_payee_uncategorized() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        db.apply_import(&[ImportRow {
+            account_id: checking.id,
+            posted_on: "2026-12-08".into(),
+            payee: "New Shop".into(),
+            amount_cents: 900,
+            kind: TxKind::Expense,
+            category_id: None,
+            counterparty_account_id: None,
+            external_id: "simplefin:new".into(),
+        }])
+        .unwrap();
+        let imported = db.list_transactions(None, None).unwrap().pop().unwrap();
+        assert_eq!(imported.category_id, None);
+        assert_eq!(imported.kind, "expense");
+    }
+
+    #[test]
+    fn recast_debt_payment_fills_a_blank_sibling_payee() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 20_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let card = db
+            .create_account(NewAccount {
+                name: "Visa".into(),
+                kind: "credit".into(),
+                opening_balance_cents: 5_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let first = db
+            .create_transaction(NewTransaction {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-01".into(),
+                payee: "PAYMENT THANK YOU".into(),
+                amount_cents: 2000,
+                kind: "expense".into(),
+                category_id: None,
+                counterparty_account_id: None,
+                note: String::new(),
+                external_id: Some("simplefin:pay1".into()),
+                require_category: false,
+                splits: Vec::new(),
+            })
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: checking.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "Payment Thank You".into(),
+            amount_cents: 1500,
+            kind: "expense".into(),
+            category_id: None,
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: Some("simplefin:pay2".into()),
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        db.update_transaction(
+            &first.id,
+            None,
+            None,
+            None,
+            None,
+            Some("debt_payment".into()),
+            Some(Some(card.id.clone())),
+            None,
+        )
+        .unwrap();
+        let sibling = db
+            .list_transactions(None, None)
+            .unwrap()
+            .into_iter()
+            .find(|tx| tx.external_id.as_deref() == Some("simplefin:pay2"))
+            .unwrap();
+        assert_eq!(sibling.kind, "debt_payment");
+        assert_eq!(sibling.counterparty_account_id.as_deref(), Some(card.id.as_str()));
+        assert_eq!(sibling.category_id, None);
+    }
+
+    #[test]
+    fn account_kind_can_change_from_checking_to_credit() {
+        let db = temp_db();
+        let account = db
+            .create_account(NewAccount {
+                name: "Visa".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: account.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "Store".into(),
+            amount_cents: 1200,
+            kind: "expense".into(),
+            category_id: None,
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: None,
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        let updated = db
+            .update_account(&account.id, None, None, None, None, Some("credit".into()), None)
+            .unwrap();
+        assert_eq!(updated.kind, "credit");
+        assert_eq!(db.balances().unwrap()[0].1, 1200);
+    }
+
+    #[test]
+    fn account_kind_rejects_income_on_a_credit_card() {
+        let db = temp_db();
+        let account = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: account.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "Pay".into(),
+            amount_cents: 500,
+            kind: "income".into(),
+            category_id: None,
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: None,
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        let err = db
+            .update_account(&account.id, None, None, None, None, Some("credit".into()), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("income"));
+    }
+
+    #[test]
+    fn ignore_does_not_count_as_spending() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 10_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let groceries = db
+            .create_category(NewCategory {
+                name: "Groceries".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.set_budget("2026-12", &[(groceries.id.clone(), 20000)])
+            .unwrap();
+        let tx = db
+            .create_transaction(NewTransaction {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-08".into(),
+                payee: "Payment Thank You".into(),
+                amount_cents: 2500,
+                kind: "expense".into(),
+                category_id: Some(groceries.id.clone()),
+                counterparty_account_id: None,
+                note: String::new(),
+                external_id: None,
+                require_category: false,
+                splits: Vec::new(),
+            })
+            .unwrap();
+        db.update_transaction(
+            &tx.id,
+            None,
+            None,
+            None,
+            None,
+            Some("ignore".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        let lines = db.budget("2026-12").unwrap();
+        let line = lines.iter().find(|line| line.category_id == groceries.id).unwrap();
+        assert_eq!(line.actual_cents, 0);
+        assert_eq!(db.balances().unwrap()[0].1, 10_000);
+    }
+
+    #[test]
     fn import_skips_a_duplicate_external_id() {
         let db = temp_db();
         let account = db
@@ -3367,6 +4454,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let row = ImportRow {
@@ -3396,6 +4484,7 @@ mod tests {
                 opening_balance_cents: 10_000,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -3423,7 +4512,7 @@ mod tests {
         assert_eq!(payees[0].name, "Paycheck");
         let summary = db.summary("2026-04").unwrap();
         assert_eq!(summary.income_cents, 100_000);
-        assert_eq!(summary.uncategorized.len(), 1);
+        assert_eq!(summary.uncategorized.len(), 0);
         let needs = summary.rules.iter().find(|rule| rule.name == "Needs").unwrap();
         assert_eq!(needs.planned_cents, 50_000);
         assert!(!summary.days.is_empty());
@@ -3454,6 +4543,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let card = db
@@ -3463,6 +4553,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -3558,6 +4649,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let checking = db
@@ -3567,6 +4659,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         db.create_transaction(NewTransaction {
@@ -3613,6 +4706,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -3675,6 +4769,31 @@ mod tests {
         assert_eq!(envelope.this_month_cents, 100_000);
         assert_eq!(envelope.budget_category_id.as_deref(), Some(needs.category_id.as_str()));
         assert!(summary.assignment.is_none());
+    }
+
+    #[test]
+    fn choosing_hybrid_reuses_existing_bucket_categories() {
+        let db = temp_db();
+        let needs = db
+            .create_category(NewCategory {
+                name: "Needs".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.update_settings(&SettingsUpdate {
+            budget_type: Some("fifty_thirty_twenty_envelope".into()),
+            ..SettingsUpdate::default()
+        })
+        .unwrap();
+        assert_eq!(db.category_by_name("Needs").unwrap().unwrap().id, needs.id);
+        let err = db
+            .create_category(NewCategory {
+                name: "Needs".into(),
+                kind: "expense".into(),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(db.list_allocations().unwrap().len(), 3);
     }
 
     #[test]
@@ -3752,6 +4871,7 @@ mod tests {
                 opening_balance_cents: 100_000,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let emergency = db
@@ -3761,6 +4881,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let vacation = db
@@ -3770,6 +4891,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -3842,6 +4964,7 @@ mod tests {
                 opening_balance_cents: 100_000,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         db.create_transaction(NewTransaction {
@@ -3875,6 +4998,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let savings = db
@@ -3884,6 +5008,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         db.create_recurring(NewRecurring {
@@ -3970,6 +5095,7 @@ mod tests {
                 opening_balance_cents: 0,
                 external_id: None,
                 credit_limit_cents: None,
+                category_id: None,
             })
             .unwrap();
         let rule = db
@@ -4078,6 +5204,7 @@ mod tests {
             opening_balance_cents: 0,
             external_id: None,
             credit_limit_cents: None,
+            category_id: None,
         })
         .unwrap();
         db.backup_now().unwrap();
@@ -4095,6 +5222,7 @@ mod tests {
             opening_balance_cents: 100,
             external_id: None,
             credit_limit_cents: None,
+            category_id: None,
         })
         .unwrap();
         db.backup_now().unwrap();
@@ -4105,6 +5233,7 @@ mod tests {
             opening_balance_cents: 50,
             external_id: None,
             credit_limit_cents: None,
+            category_id: None,
         })
         .unwrap();
         assert_eq!(db.list_accounts().unwrap().len(), 2);
@@ -4117,5 +5246,223 @@ mod tests {
         let names: Vec<_> = db.list_accounts().unwrap().into_iter().map(|account| account.name).collect();
         assert!(names.contains(&"Later".to_string()));
         assert!(names.contains(&"Keep".to_string()));
+    }
+
+    #[test]
+    fn loan_payment_expense_counts_in_category_and_reduces_the_loan() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 200_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let needs = db
+            .create_category(NewCategory {
+                name: "Needs".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.insert_rule(&needs.id, "spending", Some(5000), None).unwrap();
+        let mortgage = db
+            .create_category(NewCategory {
+                name: "Mortgage".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.update_category(
+            &mortgage.id,
+            &CategoryUpdate {
+                name: None,
+                budget_category_id: Some(Some(needs.id.clone())),
+                hidden: None,
+                carry_over: None,
+            },
+        )
+        .unwrap();
+        let loan = db
+            .create_account(NewAccount {
+                name: "Mortgage loan".into(),
+                kind: "loan".into(),
+                opening_balance_cents: 500_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: Some(mortgage.id.clone()),
+            })
+            .unwrap();
+        db.set_budget("2026-12", &[(mortgage.id.clone(), 200_000)])
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: checking.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "Lender".into(),
+            amount_cents: 150_000,
+            kind: "expense".into(),
+            category_id: Some(mortgage.id.clone()),
+            counterparty_account_id: Some(loan.id.clone()),
+            note: String::new(),
+            external_id: None,
+            require_category: true,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        let lines = db.budget("2026-12").unwrap();
+        let line = lines
+            .iter()
+            .find(|line| line.category_id == mortgage.id)
+            .unwrap();
+        assert_eq!(line.actual_cents, 150_000);
+        let balances = db.balances().unwrap();
+        let checking_balance = balances
+            .iter()
+            .find(|(account, _)| account.id == checking.id)
+            .unwrap()
+            .1;
+        let loan_balance = balances
+            .iter()
+            .find(|(account, _)| account.id == loan.id)
+            .unwrap()
+            .1;
+        assert_eq!(checking_balance, 50_000);
+        assert_eq!(loan_balance, 350_000);
+    }
+
+    #[test]
+    fn expense_without_a_loan_dest_is_unchanged() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 10_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let groceries = db
+            .create_category(NewCategory {
+                name: "Groceries".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.set_budget("2026-12", &[(groceries.id.clone(), 10_000)])
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: checking.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "Market".into(),
+            amount_cents: 2_000,
+            kind: "expense".into(),
+            category_id: Some(groceries.id.clone()),
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: None,
+            require_category: true,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(db.balances().unwrap()[0].1, 8_000);
+        let lines = db.budget("2026-12").unwrap();
+        let line = lines
+            .iter()
+            .find(|line| line.category_id == groceries.id)
+            .unwrap();
+        assert_eq!(line.actual_cents, 2_000);
+    }
+
+    #[test]
+    fn expense_cannot_dest_a_credit_card() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 10_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let card = db
+            .create_account(NewAccount {
+                name: "Visa".into(),
+                kind: "credit".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let groceries = db
+            .create_category(NewCategory {
+                name: "Groceries".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        let err = db
+            .create_transaction(NewTransaction {
+                account_id: checking.id,
+                posted_on: "2026-12-08".into(),
+                payee: "Card payment".into(),
+                amount_cents: 2_000,
+                kind: "expense".into(),
+                category_id: Some(groceries.id),
+                counterparty_account_id: Some(card.id),
+                note: String::new(),
+                external_id: None,
+                require_category: true,
+                splits: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("loan"));
+    }
+
+    #[test]
+    fn only_a_loan_can_link_to_a_category() {
+        let db = temp_db();
+        let groceries = db
+            .create_category(NewCategory {
+                name: "Groceries".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        let err = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: Some(groceries.id.clone()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("loan"));
+        let card = db
+            .create_account(NewAccount {
+                name: "Visa".into(),
+                kind: "credit".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let err = db
+            .update_account(
+                &card.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(groceries.id)),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("loan"));
     }
 }

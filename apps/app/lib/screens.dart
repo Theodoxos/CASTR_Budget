@@ -383,7 +383,9 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
 
   Widget _recentTransactions(BuildContext context, {required bool fillHeight}) {
     var rows = widget.store.homeTransactions.toList();
-    if (_recentFilter != 'all') {
+    if (_recentFilter == 'uncategorized') {
+      rows = rows.where((tx) => tx.needsCategory).toList();
+    } else if (_recentFilter != 'all') {
       rows = rows.where((tx) => tx.kind == _recentFilter).toList();
     }
     rows.sort((a, b) {
@@ -429,9 +431,13 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
 
   Widget _recentList(BuildContext context, List<TransactionRecord> rows, {required bool fillHeight}) {
     if (rows.isEmpty) {
-      return const Align(
+      return Align(
         alignment: Alignment.topLeft,
-        child: Text('No transactions this month.'),
+        child: Text(
+          _recentFilter == 'uncategorized'
+              ? 'No uncategorized transactions this month.'
+              : 'No transactions this month.',
+        ),
       );
     }
     if (!fillHeight) {
@@ -455,9 +461,11 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
 
   static const _recentFilters = <String, String>{
     'all': 'All transactions',
+    'uncategorized': 'Uncategorized',
     'expense': 'Expenses',
     'income': 'Income',
     'transfer': 'Transfers',
+    'ignore': 'Ignored',
   };
 
   Widget _recentFilterMenu(BuildContext context) {
@@ -505,6 +513,7 @@ class _DashboardSpendingChartState extends State<_DashboardSpendingChart> {
       'income' => 'Income',
       'transfer' => 'Transfer',
       'debt_payment' => 'Debt payment',
+      'ignore' => 'Ignored',
       _ => widget.store.nameForCategory(transaction.categoryId),
     };
     final amountColor = transaction.kind == 'income'
@@ -2806,18 +2815,24 @@ class AccountsScreen extends StatelessWidget {
   Future<void> _add(BuildContext context) async {
     final saved = await showDialog<_AddAccountResult>(
       context: context,
-      builder: (context) => const _AddAccountDialog(),
+      builder: (context) => _AddAccountDialog(store: store),
     );
     if (saved == null) {
       return;
     }
-    await store.addAccount(saved.name, saved.kind, saved.openingCents, creditLimitCents: saved.creditLimitCents);
+    await store.addAccount(
+      saved.name,
+      saved.kind,
+      saved.openingCents,
+      creditLimitCents: saved.creditLimitCents,
+      categoryId: saved.categoryId,
+    );
   }
 
   Future<void> _edit(BuildContext context, Account account) async {
     final saved = await showDialog<_AccountEditResult>(
       context: context,
-      builder: (context) => _EditAccountDialog(account: account),
+      builder: (context) => _EditAccountDialog(store: store, account: account),
     );
     if (saved == null) {
       return;
@@ -2935,16 +2950,20 @@ class _AddAccountResult {
     required this.kind,
     required this.openingCents,
     this.creditLimitCents,
+    this.categoryId,
   });
 
   final String name;
   final String kind;
   final int openingCents;
   final int? creditLimitCents;
+  final String? categoryId;
 }
 
 class _AddAccountDialog extends StatefulWidget {
-  const _AddAccountDialog();
+  const _AddAccountDialog({required this.store});
+
+  final BudgetStore store;
 
   @override
   State<_AddAccountDialog> createState() => _AddAccountDialogState();
@@ -2955,6 +2974,7 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
   final _opening = TextEditingController();
   final _limit = TextEditingController();
   var _kind = 'checking';
+  String? _categoryId;
   String? _openingError;
   String? _limitError;
 
@@ -2989,7 +3009,13 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
     }
     Navigator.pop(
       context,
-      _AddAccountResult(name: name, kind: _kind, openingCents: openingCents, creditLimitCents: limitCents),
+      _AddAccountResult(
+        name: name,
+        kind: _kind,
+        openingCents: openingCents,
+        creditLimitCents: limitCents,
+        categoryId: _kind == 'loan' ? _categoryId : null,
+      ),
     );
   }
 
@@ -3004,18 +3030,14 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
           children: [
             TextField(controller: _name, decoration: const InputDecoration(labelText: 'Name')),
             const SizedBox(height: 12),
-            DropdownMenu<String>(
-              initialSelection: _kind,
-              label: const Text('Kind'),
-              expandedInsets: EdgeInsets.zero,
-              dropdownMenuEntries: const [
-                DropdownMenuEntry(value: 'checking', label: 'Checking'),
-                DropdownMenuEntry(value: 'savings', label: 'Savings'),
-                DropdownMenuEntry(value: 'cash', label: 'Cash'),
-                DropdownMenuEntry(value: 'credit', label: 'Credit card'),
-                DropdownMenuEntry(value: 'loan', label: 'Loan'),
-              ],
-              onSelected: (value) => setState(() => _kind = value ?? 'checking'),
+            _accountKindMenu(
+              value: _kind,
+              onSelected: (value) => setState(() {
+                _kind = value;
+                if (_kind != 'loan') {
+                  _categoryId = null;
+                }
+              }),
             ),
             const SizedBox(height: 12),
             _MoneyField(
@@ -3031,6 +3053,14 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
                 label: 'Credit limit',
                 errorText: _limitError,
                 onChanged: (_) => setState(() => _limitError = null),
+              ),
+            ],
+            if (_kind == 'loan') ...[
+              const SizedBox(height: 12),
+              _loanCategoryMenu(
+                store: widget.store,
+                value: _categoryId,
+                onSelected: (value) => setState(() => _categoryId = value),
               ),
             ],
           ],
@@ -3052,8 +3082,9 @@ class _AccountEditResult {
 }
 
 class _EditAccountDialog extends StatefulWidget {
-  const _EditAccountDialog({required this.account});
+  const _EditAccountDialog({required this.store, required this.account});
 
+  final BudgetStore store;
   final Account account;
 
   @override
@@ -3064,6 +3095,8 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
   late final TextEditingController _name;
   late final TextEditingController _opening;
   late final TextEditingController _limit;
+  late String _kind;
+  String? _categoryId;
   String? _openingError;
   String? _limitError;
 
@@ -3076,6 +3109,8 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
     _limit = TextEditingController(
       text: account.creditLimitCents == null ? '' : formatCents(account.creditLimitCents!),
     );
+    _kind = account.kind;
+    _categoryId = account.categoryId;
   }
 
   @override
@@ -3098,9 +3133,10 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
     }
     final payload = <String, dynamic>{
       'name': name,
+      'kind': _kind,
       'opening_balance_cents': openingCents,
     };
-    if (widget.account.kind == 'credit') {
+    if (_kind == 'credit') {
       final text = _limit.text.trim();
       if (text.isEmpty) {
         payload['credit_limit_cents'] = null;
@@ -3112,7 +3148,10 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
         }
         payload['credit_limit_cents'] = cents;
       }
+    } else {
+      payload['credit_limit_cents'] = null;
     }
+    payload['category_id'] = _kind == 'loan' ? _categoryId : null;
     Navigator.pop(context, _AccountEditResult('save', payload));
   }
 
@@ -3127,7 +3166,15 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(_accountKindLabel(account.kind)),
+            _accountKindMenu(
+              value: _kind,
+              onSelected: (value) => setState(() {
+                _kind = value;
+                if (_kind != 'loan') {
+                  _categoryId = null;
+                }
+              }),
+            ),
             const SizedBox(height: 12),
             TextField(controller: _name, decoration: const InputDecoration(labelText: 'Name')),
             const SizedBox(height: 12),
@@ -3137,13 +3184,21 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
               errorText: _openingError,
               onChanged: (_) => setState(() => _openingError = null),
             ),
-            if (account.kind == 'credit') ...[
+            if (_kind == 'credit') ...[
               const SizedBox(height: 12),
               _MoneyField(
                 controller: _limit,
                 label: 'Credit limit',
                 errorText: _limitError,
                 onChanged: (_) => setState(() => _limitError = null),
+              ),
+            ],
+            if (_kind == 'loan') ...[
+              const SizedBox(height: 12),
+              _loanCategoryMenu(
+                store: widget.store,
+                value: _categoryId,
+                onSelected: (value) => setState(() => _categoryId = value),
               ),
             ],
           ],
@@ -3178,6 +3233,32 @@ String _accountKindLabel(String kind) {
   };
 }
 
+Widget _accountKindMenu({
+  required String value,
+  required ValueChanged<String> onSelected,
+}) {
+  const kinds = {
+    'checking': 'Checking',
+    'savings': 'Savings',
+    'cash': 'Cash',
+    'credit': 'Credit card',
+    'loan': 'Loan',
+  };
+  return DropdownButtonFormField<String>(
+    key: ValueKey('account-kind-$value'),
+    initialValue: kinds.containsKey(value) ? value : 'checking',
+    decoration: const InputDecoration(labelText: 'Type'),
+    items: [
+      for (final entry in kinds.entries) DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+    ],
+    onChanged: (id) {
+      if (id != null) {
+        onSelected(id);
+      }
+    },
+  );
+}
+
 String? _creditUtilizationLine(Account account) {
   final limit = account.creditLimitCents;
   if (account.kind != 'credit' || limit == null || limit <= 0) {
@@ -3185,6 +3266,17 @@ String? _creditUtilizationLine(Account account) {
   }
   final percent = ((account.balanceCents * 100) + (limit ~/ 2)) ~/ limit;
   return 'Credit utilization $percent% · ${formatCents(account.balanceCents)} of ${formatCents(limit)}';
+}
+
+String _transactionCategoryLabel(BudgetStore store, TransactionRecord transaction) {
+  return switch (transaction.kind) {
+    'income' => 'Income',
+    'expense' => store.nameForCategory(transaction.categoryId),
+    'transfer' => 'Transfer',
+    'debt_payment' => 'Debt payment',
+    'ignore' => 'Ignored',
+    _ => transaction.kind,
+  };
 }
 
 bool _transactionMatches(BudgetStore store, TransactionRecord transaction, String query) {
@@ -3201,7 +3293,8 @@ bool _transactionMatches(BudgetStore store, TransactionRecord transaction, Strin
     formatCents(transaction.amountCents),
     store.nameForAccount(transaction.accountId),
     if (dest != null) store.nameForAccount(dest),
-    store.nameForCategory(transaction.categoryId),
+    _transactionCategoryLabel(store, transaction),
+    if (transaction.needsCategory) 'uncategorized needs category',
   ].join(' ').toLowerCase();
   return haystack.contains(needle);
 }
@@ -3217,8 +3310,7 @@ class ActivityScreen extends StatefulWidget {
 
 class _ActivityScreenState extends State<ActivityScreen> {
   final _search = TextEditingController();
-  List<TransactionRecord>? _all;
-  var _loadingAll = false;
+  var _uncategorizedOnly = false;
 
   BudgetStore get store => widget.store;
 
@@ -3238,46 +3330,23 @@ class _ActivityScreenState extends State<ActivityScreen> {
   }
 
   void _onStore() {
-    _all = null;
-    if (!mounted) {
-      return;
-    }
-    if (_search.text.trim().isNotEmpty) {
-      _loadAll();
-    } else {
+    if (mounted) {
       setState(() {});
     }
   }
 
-  void _onQuery() {
-    setState(() {});
-    if (_search.text.trim().isNotEmpty) {
-      _loadAll();
-    }
-  }
-
-  Future<void> _loadAll() async {
-    if (_all != null || _loadingAll) {
-      return;
-    }
-    setState(() => _loadingAll = true);
-    try {
-      _all = await store.api.allTransactions();
-    } catch (_) {
-      _all = store.transactions;
-    }
-    if (mounted) {
-      setState(() => _loadingAll = false);
-    }
-  }
+  void _onQuery() => setState(() {});
 
   @override
   Widget build(BuildContext context) {
     final query = _search.text.trim();
-    final source = query.isEmpty ? store.transactions : (_all ?? store.transactions);
-    final rows = query.isEmpty
-        ? source
-        : source.where((tx) => _transactionMatches(store, tx, query)).toList();
+    var rows = store.transactions;
+    if (_uncategorizedOnly) {
+      rows = rows.where((tx) => tx.needsCategory).toList();
+    }
+    if (query.isNotEmpty) {
+      rows = rows.where((tx) => _transactionMatches(store, tx, query)).toList();
+    }
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
@@ -3336,7 +3405,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
           spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
           decoration: InputDecoration(
             labelText: 'Search transactions',
-            hintText: 'Payee, amount, account, category, date, or note',
+            hintText: 'Payee, uncategorized, amount, account, category, date, or note',
             prefixIcon: const Icon(Icons.search),
             suffixIcon: query.isEmpty
                 ? null
@@ -3347,14 +3416,26 @@ class _ActivityScreenState extends State<ActivityScreen> {
                   ),
           ),
         ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilterChip(
+            avatar: const Icon(Icons.label_off_outlined, size: 18),
+            label: const Text('Uncategorized'),
+            selected: _uncategorizedOnly,
+            onSelected: (selected) => setState(() => _uncategorizedOnly = selected),
+          ),
+        ),
         const SizedBox(height: 16),
-        if (store.transactions.isEmpty && query.isEmpty)
+        if (store.transactions.isEmpty && !_uncategorizedOnly && query.isEmpty)
           const _Empty(text: 'No transactions in this month.')
         else if (rows.isEmpty)
           _Empty(
-            text: query.isEmpty
-                ? 'No transactions in this month.'
-                : (_loadingAll ? 'Searching…' : 'No matching transactions.'),
+            text: _uncategorizedOnly && query.isEmpty
+                ? 'No uncategorized transactions this month.'
+                : query.isNotEmpty
+                    ? 'No matching transactions this month.'
+                    : 'No transactions in this month.',
           )
         else
           ...rows.map((transaction) {
@@ -3373,7 +3454,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
                             Text(transaction.payee, overflow: TextOverflow.ellipsis),
                             const SizedBox(height: 2),
                             Text(
-                              '${transaction.postedOn} · ${transaction.kind} · ${store.nameForAccount(transaction.accountId)}',
+                              '${transaction.postedOn} · ${_transactionCategoryLabel(store, transaction)} · ${store.nameForAccount(transaction.accountId)}',
                               overflow: TextOverflow.ellipsis,
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
@@ -3450,7 +3531,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
     final note = TextEditingController();
     var kind = 'expense';
     var accountId = store.accounts.first.id;
-    String? categoryId = _categoryForKind(store, 'expense');
+    String? categoryId;
     String? otherId = store.accounts.length > 1 ? store.accounts[1].id : null;
     var date = todayIso();
     void alignAccounts() {
@@ -3458,16 +3539,13 @@ class _ActivityScreenState extends State<ActivityScreen> {
       if (from.isNotEmpty && !from.any((account) => account.id == accountId)) {
         accountId = from.first.id;
       }
-      if (kind == 'transfer' || kind == 'debt_payment') {
-        final to = _toAccounts(store, kind).where((account) => account.id != accountId).toList();
-        if (to.isEmpty) {
-          otherId = null;
-        } else if (otherId == null || !to.any((account) => account.id == otherId)) {
-          otherId = to.first.id;
-        }
-      } else {
-        otherId = null;
-      }
+      otherId = _alignedDestId(
+        store: store,
+        kind: kind,
+        accountId: accountId,
+        categoryId: categoryId,
+        otherId: otherId,
+      );
     }
 
     alignAccounts();
@@ -3484,7 +3562,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
                   value: kind,
                   onSelected: (value) => setLocal(() {
                     kind = value;
-                    categoryId = _categoryForKind(store, value);
+                    categoryId = null;
                     alignAccounts();
                   }),
                 ),
@@ -3521,16 +3599,23 @@ class _ActivityScreenState extends State<ActivityScreen> {
                     accounts: _toAccounts(store, kind).where((account) => account.id != accountId).toList(),
                     onSelected: (value) => setLocal(() => otherId = value),
                   ),
+                  if (kind == 'transfer') _savingsTransferHint(context),
                 ],
                 if (kind == 'expense') ...[
                   const SizedBox(height: 12),
-                  _categoryMenu(
-                    choices: {
-                      '': 'No category',
-                      for (final category in _transactionCategories(store, kind)) category.id: category.name,
-                    },
+                  _groupedCategoryMenu(
+                    store: store,
                     value: categoryId,
-                    onSelected: (value) => setLocal(() => categoryId = value),
+                    onSelected: (value) => setLocal(() {
+                      categoryId = value;
+                      alignAccounts();
+                    }),
+                  ),
+                  ..._payLoanFields(
+                    store: store,
+                    categoryId: categoryId,
+                    loanId: otherId,
+                    onSelected: (value) => setLocal(() => otherId = value),
                   ),
                 ],
                 const SizedBox(height: 12),
@@ -3571,7 +3656,9 @@ class _ActivityScreenState extends State<ActivityScreen> {
         cents != null &&
         cents > 0 &&
         (kind != 'income' || _fromAccounts(store, kind).isNotEmpty) &&
-        ((kind != 'transfer' && kind != 'debt_payment') || otherId != null);
+        ((kind != 'transfer' && kind != 'debt_payment') || otherId != null) &&
+        (kind != 'expense' || matchingCategory) &&
+        (!_needsPayLoan(store, kind, categoryId) || otherId != null);
     if (canSave) {
       final payload = <String, dynamic>{
         'account_id': accountId,
@@ -3580,7 +3667,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
         'amount_cents': cents,
         'kind': kind,
         'category_id': kind == 'expense' ? (matchingCategory ? categoryId : null) : null,
-        'counterparty_account_id': kind == 'transfer' || kind == 'debt_payment' ? otherId : null,
+        'counterparty_account_id': kind == 'transfer' || kind == 'debt_payment' || kind == 'expense' ? otherId : null,
         'note': note.text,
       };
       if (kind == 'debt_payment') {
@@ -3605,7 +3692,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
     var kind = 'expense';
     var cadence = 'monthly';
     var accountId = store.accounts.firstWhere((account) => !account.closed).id;
-    String? categoryId = _categoryForKind(store, 'expense');
+    String? categoryId;
     String? otherId = store.accounts.where((account) => !account.closed && account.id != accountId).firstOrNull?.id;
     var date = todayIso();
     void alignAccounts() {
@@ -3613,16 +3700,13 @@ class _ActivityScreenState extends State<ActivityScreen> {
       if (from.isNotEmpty && !from.any((account) => account.id == accountId)) {
         accountId = from.first.id;
       }
-      if (kind == 'transfer' || kind == 'debt_payment') {
-        final to = _toAccounts(store, kind).where((account) => account.id != accountId).toList();
-        if (to.isEmpty) {
-          otherId = null;
-        } else if (otherId == null || !to.any((account) => account.id == otherId)) {
-          otherId = to.first.id;
-        }
-      } else {
-        otherId = null;
-      }
+      otherId = _alignedDestId(
+        store: store,
+        kind: kind,
+        accountId: accountId,
+        categoryId: categoryId,
+        otherId: otherId,
+      );
     }
 
     alignAccounts();
@@ -3639,7 +3723,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
                   value: kind,
                   onSelected: (value) => setLocal(() {
                     kind = value;
-                    categoryId = _categoryForKind(store, value);
+                    categoryId = null;
                     alignAccounts();
                   }),
                 ),
@@ -3676,16 +3760,23 @@ class _ActivityScreenState extends State<ActivityScreen> {
                     accounts: _toAccounts(store, kind).where((account) => account.id != accountId).toList(),
                     onSelected: (value) => setLocal(() => otherId = value),
                   ),
+                  if (kind == 'transfer') _savingsTransferHint(context),
                 ],
                 if (kind == 'expense') ...[
                   const SizedBox(height: 12),
-                  _categoryMenu(
-                    choices: {
-                      '': 'No category',
-                      for (final category in _transactionCategories(store, kind)) category.id: category.name,
-                    },
+                  _groupedCategoryMenu(
+                    store: store,
                     value: categoryId,
-                    onSelected: (value) => setLocal(() => categoryId = value),
+                    onSelected: (value) => setLocal(() {
+                      categoryId = value;
+                      alignAccounts();
+                    }),
+                  ),
+                  ..._payLoanFields(
+                    store: store,
+                    categoryId: categoryId,
+                    loanId: otherId,
+                    onSelected: (value) => setLocal(() => otherId = value),
                   ),
                 ],
                 const SizedBox(height: 12),
@@ -3736,7 +3827,9 @@ class _ActivityScreenState extends State<ActivityScreen> {
         cents != null &&
         cents > 0 &&
         (kind != 'income' || _fromAccounts(store, kind).isNotEmpty) &&
-        ((kind != 'transfer' && kind != 'debt_payment') || otherId != null);
+        ((kind != 'transfer' && kind != 'debt_payment') || otherId != null) &&
+        (kind != 'expense' || matchingCategory) &&
+        (!_needsPayLoan(store, kind, categoryId) || otherId != null);
     if (canSave) {
       await store.addRecurring({
         'payee': payee.text.trim(),
@@ -3746,7 +3839,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
         'cadence': cadence,
         'next_on': date,
         'category_id': kind == 'expense' ? (matchingCategory ? categoryId : null) : null,
-        'counterparty_account_id': kind == 'transfer' || kind == 'debt_payment' ? otherId : null,
+        'counterparty_account_id': kind == 'transfer' || kind == 'debt_payment' || kind == 'expense' ? otherId : null,
       });
     }
     Future<void>.delayed(const Duration(milliseconds: 400), () {
@@ -3761,7 +3854,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
     var kind = rule.kind;
     var cadence = rule.cadence;
     var accountId = rule.accountId;
-    String? categoryId = rule.categoryId ?? _categoryForKind(store, rule.kind);
+    String? categoryId = rule.categoryId;
     String? otherId = rule.counterpartyAccountId;
     var nextOn = rule.nextOn;
     var applyFrom = todayIso();
@@ -3770,16 +3863,13 @@ class _ActivityScreenState extends State<ActivityScreen> {
       if (from.isNotEmpty && !from.any((account) => account.id == accountId)) {
         accountId = from.first.id;
       }
-      if (kind == 'transfer' || kind == 'debt_payment') {
-        final to = _toAccounts(store, kind).where((account) => account.id != accountId).toList();
-        if (to.isEmpty) {
-          otherId = null;
-        } else if (otherId == null || !to.any((account) => account.id == otherId)) {
-          otherId = to.first.id;
-        }
-      } else {
-        otherId = null;
-      }
+      otherId = _alignedDestId(
+        store: store,
+        kind: kind,
+        accountId: accountId,
+        categoryId: categoryId,
+        otherId: otherId,
+      );
     }
 
     alignAccounts();
@@ -3796,7 +3886,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
                   value: kind,
                   onSelected: (value) => setLocal(() {
                     kind = value;
-                    categoryId = _categoryForKind(store, value);
+                    categoryId = null;
                     alignAccounts();
                   }),
                 ),
@@ -3833,16 +3923,23 @@ class _ActivityScreenState extends State<ActivityScreen> {
                     accounts: _toAccounts(store, kind).where((account) => account.id != accountId).toList(),
                     onSelected: (value) => setLocal(() => otherId = value),
                   ),
+                  if (kind == 'transfer') _savingsTransferHint(context),
                 ],
                 if (kind == 'expense') ...[
                   const SizedBox(height: 12),
-                  _categoryMenu(
-                    choices: {
-                      '': 'No category',
-                      for (final category in _transactionCategories(store, kind)) category.id: category.name,
-                    },
+                  _groupedCategoryMenu(
+                    store: store,
                     value: categoryId,
-                    onSelected: (value) => setLocal(() => categoryId = value),
+                    onSelected: (value) => setLocal(() {
+                      categoryId = value;
+                      alignAccounts();
+                    }),
+                  ),
+                  ..._payLoanFields(
+                    store: store,
+                    categoryId: categoryId,
+                    loanId: otherId,
+                    onSelected: (value) => setLocal(() => otherId = value),
                   ),
                 ],
                 const SizedBox(height: 12),
@@ -3914,7 +4011,9 @@ class _ActivityScreenState extends State<ActivityScreen> {
         cents != null &&
         cents > 0 &&
         (kind != 'income' || _fromAccounts(store, kind).isNotEmpty) &&
-        ((kind != 'transfer' && kind != 'debt_payment') || otherId != null);
+        ((kind != 'transfer' && kind != 'debt_payment') || otherId != null) &&
+        (kind != 'expense' || matchingCategory) &&
+        (!_needsPayLoan(store, kind, categoryId) || otherId != null);
     if (canSave) {
       await store.updateRecurring(rule.id, {
         'payee': payee.text.trim(),
@@ -3926,7 +4025,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
         'apply_from': applyFrom,
         'active': rule.active,
         'category_id': kind == 'expense' ? (matchingCategory ? categoryId : null) : null,
-        'counterparty_account_id': kind == 'transfer' || kind == 'debt_payment' ? otherId : null,
+        'counterparty_account_id': kind == 'transfer' || kind == 'debt_payment' || kind == 'expense' ? otherId : null,
       });
     }
     Future<void>.delayed(const Duration(milliseconds: 400), () {
@@ -3953,17 +4052,29 @@ class _ActivityScreenState extends State<ActivityScreen> {
   }
 }
 
-class BanksScreen extends StatelessWidget {
+class BanksScreen extends StatefulWidget {
   const BanksScreen({super.key, required this.store});
 
   final BudgetStore store;
+
+  @override
+  State<BanksScreen> createState() => _BanksScreenState();
+}
+
+class _BanksScreenState extends State<BanksScreen> {
+  ImportResult? _connectResult;
+  String? _connectError;
+
+  BudgetStore get store => widget.store;
 
   @override
   Widget build(BuildContext context) {
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const Text('Credentials stay on the server. A sync writes transactions through the normal budget API.'),
+        const Text(
+          'Paste a SimpleFIN Bridge setup token. The server claims it once, stores the access URL, and imports transactions. Credentials stay on the server.',
+        ),
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,
@@ -3972,6 +4083,15 @@ class BanksScreen extends StatelessWidget {
             FilledButton.tonal(onPressed: () => _gocardless(context), child: const Text('Add GoCardless')),
           ],
         ),
+        if (_connectResult != null) ...[
+          const SizedBox(height: 12),
+          Text('Added ${_connectResult!.added}. Skipped ${_connectResult!.skipped}.'),
+          ..._connectResult!.errors.map((error) => Text(error)),
+        ],
+        if (_connectError != null) ...[
+          const SizedBox(height: 12),
+          Text(_connectError!),
+        ],
         const SizedBox(height: 16),
         if (store.connections.isEmpty)
           const _Empty(text: 'No bank connections yet.')
@@ -3983,18 +4103,50 @@ class BanksScreen extends StatelessWidget {
 
   Future<void> _simplefin(BuildContext context) async {
     final label = TextEditingController(text: 'SimpleFIN');
-    final url = TextEditingController();
-    final saved = await _dialog(
-      context,
-      'SimpleFIN',
-      [label, url],
-      const ['Label', 'Access URL'],
+    final token = TextEditingController();
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('SimpleFIN'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: label, decoration: const InputDecoration(labelText: 'Label')),
+            const SizedBox(height: 12),
+            TextField(
+              controller: token,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Setup token',
+                helperText: 'From SimpleFIN Bridge. Used once.',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Save')),
+        ],
+      ),
     );
-    if (saved && url.text.trim().isNotEmpty) {
-      await store.addSimplefin(label.text.trim(), url.text.trim());
+    if (saved == true && token.text.trim().isNotEmpty) {
+      setState(() {
+        _connectError = null;
+        _connectResult = null;
+      });
+      try {
+        final result = await store.addSimplefin(label.text.trim(), token.text.trim());
+        if (mounted) {
+          setState(() => _connectResult = result);
+        }
+      } catch (err) {
+        if (mounted) {
+          setState(() => _connectError = err.toString());
+        }
+      }
     }
     label.dispose();
-    url.dispose();
+    token.dispose();
   }
 
   Future<void> _gocardless(BuildContext context) async {
@@ -4484,6 +4636,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
     if (saved) {
       _disposeRulesLater(previous);
+    } else {
+      final message = widget.store.error ?? 'Budget settings could not be saved.';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
     }
   }
 
@@ -4494,7 +4649,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       padding: const EdgeInsets.all(24),
       children: [
         DropdownMenu<String>(
-          key: ValueKey(widget.store.fileSettings?.budgetType),
+          key: ValueKey(widget.store.fileSettings?.budgetType ?? type),
           initialSelection: type,
           label: const Text('Budget type'),
           expandedInsets: EdgeInsets.zero,
@@ -4507,6 +4662,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             }
           },
         ),
+        if (widget.store.error != null) ...[
+          const SizedBox(height: 12),
+          Text(widget.store.error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+        ],
         const SizedBox(height: 16),
         const Text('Percentages have to add up to 100%.'),
         const SizedBox(height: 8),
@@ -4731,19 +4890,16 @@ int? _percentToBps(String text) {
   return whole * 100 + fraction;
 }
 
-String? _categoryForKind(BudgetStore store, String kind) {
-  return _transactionCategories(store, kind).firstOrNull?.id;
-}
-
 Future<void> _openViewTransaction(
   BuildContext context,
   BudgetStore store,
   TransactionRecord transaction,
-) {
+) async {
   final kindLabel = switch (transaction.kind) {
     'income' => 'Income',
     'transfer' => 'Transfer',
     'debt_payment' => 'Debt payment',
+    'ignore' => 'Ignored',
     _ => 'Expense',
   };
   final accountLabel = switch (transaction.kind) {
@@ -4752,7 +4908,7 @@ Future<void> _openViewTransaction(
     _ => 'Account',
   };
   final other = transaction.counterpartyAccountId;
-  return showDialog<void>(
+  final shouldEdit = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
       title: const Text('Transaction'),
@@ -4778,10 +4934,14 @@ Future<void> _openViewTransaction(
         ),
       ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Close')),
+        FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Edit')),
       ],
     ),
   );
+  if (shouldEdit == true && context.mounted) {
+    await _openEditTransaction(context, store, transaction);
+  }
 }
 
 Widget _transactionDetail(String label, String value) {
@@ -4803,15 +4963,19 @@ class _EditTransactionResult {
     required this.payee,
     required this.date,
     required this.note,
+    required this.kind,
     required this.categoryId,
-    required this.saveCategory,
+    required this.counterpartyAccountId,
+    this.matchRule,
   });
 
   final String payee;
   final String date;
   final String note;
+  final String kind;
   final String? categoryId;
-  final bool saveCategory;
+  final String? counterpartyAccountId;
+  final String? matchRule;
 }
 
 class _EditTransactionDialog extends StatefulWidget {
@@ -4828,9 +4992,11 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
   late final TextEditingController _payee;
   late final TextEditingController _note;
   late String _date;
+  late String _kind;
   late String? _categoryId;
-  late final bool _categorized;
-  late final Map<String, String> _choices;
+  late String? _otherId;
+  var _addRule = false;
+  late final TextEditingController _matchRule;
 
   @override
   void initState() {
@@ -4839,21 +5005,51 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
     _payee = TextEditingController(text: transaction.payee);
     _note = TextEditingController(text: transaction.note);
     _date = transaction.postedOn;
-    _categorized = transaction.kind == 'expense';
-    _choices = _categorized ? _editCategoryChoices(widget.store, transaction) : const <String, String>{};
-    _categoryId = _choices.containsKey(transaction.categoryId) ? transaction.categoryId : null;
+    _kind = transaction.kind;
+    _categoryId = transaction.categoryId;
+    _otherId = transaction.counterpartyAccountId;
+    _matchRule = TextEditingController(text: _suggestedMatchRule(transaction.payee));
+    _alignAccounts();
   }
 
   @override
   void dispose() {
     _payee.dispose();
     _note.dispose();
+    _matchRule.dispose();
     super.dispose();
+  }
+
+  void _alignAccounts() {
+    if (_kind == 'expense') {
+      if (!_isExpenseLeaf(widget.store, _categoryId)) {
+        _categoryId = null;
+      }
+    } else {
+      _categoryId = null;
+    }
+    _otherId = _alignedDestId(
+      store: widget.store,
+      kind: _kind,
+      accountId: widget.transaction.accountId,
+      categoryId: _categoryId,
+      otherId: _otherId,
+      currentDestId: widget.transaction.counterpartyAccountId,
+    );
   }
 
   void _save() {
     final payee = _payee.text.trim();
     if (payee.isEmpty) {
+      return;
+    }
+    if ((_kind == 'transfer' || _kind == 'debt_payment') && _otherId == null) {
+      return;
+    }
+    if (_kind == 'expense' && !_isExpenseLeaf(widget.store, _categoryId)) {
+      return;
+    }
+    if (_needsPayLoan(widget.store, _kind, _categoryId) && _otherId == null) {
       return;
     }
     Navigator.pop(
@@ -4862,8 +5058,10 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
         payee: payee,
         date: _date,
         note: _note.text,
-        categoryId: _categoryId,
-        saveCategory: _categorized,
+        kind: _kind,
+        categoryId: _kind == 'expense' ? _categoryId : null,
+        counterpartyAccountId: _kind == 'transfer' || _kind == 'debt_payment' || _kind == 'expense' ? _otherId : null,
+        matchRule: _addRule && _matchRule.text.trim().isNotEmpty ? _matchRule.text.trim() : null,
       ),
     );
   }
@@ -4871,6 +5069,8 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
   @override
   Widget build(BuildContext context) {
     final transaction = widget.transaction;
+    final needsDest = _kind == 'transfer' || _kind == 'debt_payment';
+    final destAccounts = _editDestAccounts(widget.store, transaction, _kind);
     return AlertDialog(
       title: const Text('Edit transaction'),
       content: SingleChildScrollView(
@@ -4880,6 +5080,24 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
           children: [
             Text(_transactionSummary(widget.store, transaction)),
             const SizedBox(height: 12),
+            _kindMenu(
+              value: _kind,
+              onSelected: (value) => setState(() {
+                _kind = value;
+                if (value == 'expense') {
+                  _categoryId = widget.transaction.categoryId;
+                }
+                _alignAccounts();
+              }),
+            ),
+            if (_kind == 'ignore') ...[
+              const SizedBox(height: 4),
+              Text(
+                'Does not count as spending and does not change the account balance.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+            const SizedBox(height: 12),
             TextField(
               controller: _payee,
               textCapitalization: TextCapitalization.none,
@@ -4888,12 +5106,36 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
               spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
               decoration: const InputDecoration(labelText: 'Payee'),
             ),
-            if (_categorized) ...[
+            if (needsDest) ...[
               const SizedBox(height: 12),
-              _categoryMenu(
-                choices: _choices,
+              _accountMenu(
+                label: _kind == 'debt_payment' ? 'Pay To Account' : 'Transfer To',
+                value: _otherId,
+                accounts: destAccounts,
+                onSelected: (value) => setState(() => _otherId = value),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'If SimpleFIN imported both sides, delete the matching deposit so it is not counted twice.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (_kind == 'transfer') _savingsTransferHint(context),
+            ],
+            if (_kind == 'expense') ...[
+              const SizedBox(height: 12),
+              _groupedCategoryMenu(
+                store: widget.store,
                 value: _categoryId,
-                onSelected: (value) => setState(() => _categoryId = value),
+                onSelected: (value) => setState(() {
+                  _categoryId = value;
+                  _alignAccounts();
+                }),
+              ),
+              ..._payLoanFields(
+                store: widget.store,
+                categoryId: _categoryId,
+                loanId: _otherId,
+                onSelected: (value) => setState(() => _otherId = value),
               ),
             ],
             ListTile(
@@ -4915,12 +5157,40 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
               },
             ),
             TextField(controller: _note, decoration: const InputDecoration(labelText: 'Note')),
+            const SizedBox(height: 12),
+            if (!_addRule)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => setState(() => _addRule = true),
+                  child: const Text('Add rule'),
+                ),
+              )
+            else
+              TextField(
+                controller: _matchRule,
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+                enableSuggestions: false,
+                spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
+                decoration: const InputDecoration(
+                  labelText: 'Payee contains',
+                  helperText: 'Example: Coinbase. Later imports that contain this text get the same type and category.',
+                ),
+              ),
           ],
         ),
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-        FilledButton(onPressed: _save, child: const Text('Save')),
+        FilledButton(
+          onPressed: (needsDest && _otherId == null) ||
+                  (_kind == 'expense' && !_isExpenseLeaf(widget.store, _categoryId)) ||
+                  (_needsPayLoan(widget.store, _kind, _categoryId) && _otherId == null)
+              ? null
+              : _save,
+          child: const Text('Save'),
+        ),
       ],
     );
   }
@@ -4938,33 +5208,114 @@ Future<void> _openEditTransaction(
   if (result == null) {
     return;
   }
-  final payload = <String, dynamic>{
+  await store.updateTransaction(transaction.id, {
     'payee': result.payee,
     'posted_on': result.date,
     'note': result.note,
-  };
-  if (result.saveCategory) {
-    payload['category_id'] = result.categoryId;
-  } else if (transaction.kind == 'income') {
-    payload['category_id'] = null;
+    'kind': result.kind,
+    'category_id': result.categoryId,
+    'counterparty_account_id': result.counterpartyAccountId,
+    if (result.matchRule != null) 'match_rule': result.matchRule,
+  });
+  if (!context.mounted || store.error != null) {
+    return;
   }
-  await store.updateTransaction(transaction.id, payload);
+  ScaffoldMessenger.of(context).showSnackBar(
+    const SnackBar(content: Text('Applied to similar payees.')),
+  );
 }
 
-Map<String, String> _editCategoryChoices(BudgetStore store, TransactionRecord transaction) {
-  final choices = <String, String>{'': 'No category'};
-  for (final category in _transactionCategories(store, transaction.kind)) {
-    choices[category.id] = category.name;
+List<Account> _editDestAccounts(BudgetStore store, TransactionRecord transaction, String kind) {
+  final dests = _toAccounts(store, kind).where((account) => account.id != transaction.accountId).toList();
+  final currentId = transaction.counterpartyAccountId;
+  if (currentId == null || dests.any((account) => account.id == currentId)) {
+    return dests;
   }
-  final current = transaction.categoryId;
-  if (current != null && !choices.containsKey(current)) {
-    for (final category in store.categories) {
-      if (category.id == current) {
-        choices[current] = category.name;
-      }
+  for (final account in store.accounts) {
+    if (account.id == currentId) {
+      dests.insert(0, account);
+      break;
     }
   }
-  return choices;
+  return dests;
+}
+
+List<Account> _loansForCategory(BudgetStore store, String? categoryId) {
+  if (categoryId == null) {
+    return const [];
+  }
+  return store.accounts
+      .where((account) => !account.closed && account.kind == 'loan' && account.categoryId == categoryId)
+      .toList();
+}
+
+bool _needsPayLoan(BudgetStore store, String kind, String? categoryId) {
+  return kind == 'expense' && _loansForCategory(store, categoryId).isNotEmpty;
+}
+
+String? _alignedDestId({
+  required BudgetStore store,
+  required String kind,
+  required String accountId,
+  required String? categoryId,
+  required String? otherId,
+  String? currentDestId,
+}) {
+  if (kind == 'transfer' || kind == 'debt_payment') {
+    final to = _toAccounts(store, kind).where((account) => account.id != accountId).toList();
+    if (currentDestId != null && !to.any((account) => account.id == currentDestId)) {
+      for (final account in store.accounts) {
+        if (account.id == currentDestId) {
+          to.insert(0, account);
+          break;
+        }
+      }
+    }
+    if (to.isEmpty) {
+      return null;
+    }
+    if (otherId == null || !to.any((account) => account.id == otherId)) {
+      return to.first.id;
+    }
+    return otherId;
+  }
+  if (kind == 'expense') {
+    final loans = _loansForCategory(store, categoryId);
+    if (loans.isEmpty) {
+      return null;
+    }
+    if (otherId == null || !loans.any((account) => account.id == otherId)) {
+      return loans.first.id;
+    }
+    return otherId;
+  }
+  return null;
+}
+
+List<Widget> _payLoanFields({
+  required BudgetStore store,
+  required String? categoryId,
+  required String? loanId,
+  required ValueChanged<String> onSelected,
+}) {
+  final loans = _loansForCategory(store, categoryId);
+  if (loans.isEmpty) {
+    return const [];
+  }
+  return [
+    const SizedBox(height: 12),
+    _accountMenu(
+      label: 'Pay loan',
+      value: loanId,
+      accounts: loans,
+      onSelected: onSelected,
+    ),
+  ];
+}
+
+String _suggestedMatchRule(String payee) {
+  final match = RegExp(r"[A-Za-z][A-Za-z']+").firstMatch(payee);
+  return match?.group(0) ?? '';
 }
 
 String _transactionSummary(BudgetStore store, TransactionRecord transaction) {
@@ -4972,6 +5323,7 @@ String _transactionSummary(BudgetStore store, TransactionRecord transaction) {
     'income' => 'Income',
     'transfer' => 'Transfer',
     'debt_payment' => 'Debt payment',
+    'ignore' => 'Ignored',
     _ => 'Expense',
   };
   final account = store.nameForAccount(transaction.accountId);
@@ -5015,11 +5367,12 @@ Widget _kindMenu({
   required String value,
   required ValueChanged<String> onSelected,
 }) {
-  const kinds = {
+  final kinds = <String, String>{
     'expense': 'Expense',
     'income': 'Income',
     'transfer': 'Transfer',
-    'debt_payment': 'Debt payment',
+    if (value == 'debt_payment') 'debt_payment': 'Debt payment',
+    'ignore': 'Ignore',
   };
   return DropdownButtonFormField<String>(
     key: ValueKey('kind-$value'),
@@ -5036,24 +5389,139 @@ Widget _kindMenu({
   );
 }
 
-Widget _categoryMenu({
-  required Map<String, String> choices,
+Widget _savingsTransferHint(BuildContext context) {
+  return Padding(
+    padding: const EdgeInsets.only(top: 4),
+    child: Text(
+      'A transfer to a savings account counts toward Savings. It is not spending.',
+      style: Theme.of(context).textTheme.bodySmall,
+    ),
+  );
+}
+
+class _CategorySection {
+  const _CategorySection(this.title, this.categories);
+
+  final String title;
+  final List<Category> categories;
+}
+
+List<_CategorySection> _expenseCategoryGroups(BudgetStore store) {
+  final sections = <_CategorySection>[];
+  final used = <String>{};
+  for (final rule in store.allocations) {
+    used.add(rule.categoryId);
+    final children = store.categories
+        .where(
+          (category) =>
+              category.kind == 'expense' &&
+              !category.hidden &&
+              category.budgetCategoryId == rule.categoryId,
+        )
+        .toList();
+    for (final child in children) {
+      used.add(child.id);
+    }
+    if (rule.role != 'spending') {
+      continue;
+    }
+    if (children.isNotEmpty) {
+      sections.add(_CategorySection(rule.name, children));
+    }
+  }
+  final other = store.categories
+      .where((category) => category.kind == 'expense' && !category.hidden && !used.contains(category.id))
+      .toList();
+  if (other.isNotEmpty) {
+    sections.add(_CategorySection('Other', other));
+  }
+  return sections;
+}
+
+bool _isExpenseLeaf(BudgetStore store, String? id) {
+  if (id == null) {
+    return false;
+  }
+  return _transactionCategories(store, 'expense').any((category) => category.id == id);
+}
+
+Widget _loanCategoryMenu({
+  required BudgetStore store,
   required String? value,
   required ValueChanged<String?> onSelected,
 }) {
-  final selected = choices.containsKey(value) ? value ?? '' : '';
+  final leaves = _transactionCategories(store, 'expense');
+  final selected = value != null && leaves.any((category) => category.id == value) ? value : '';
   return DropdownButtonFormField<String>(
-    key: ValueKey('category-$selected-${choices.keys.join()}'),
+    key: ValueKey('loan-category-$selected'),
     initialValue: selected,
-    decoration: const InputDecoration(labelText: 'Category'),
+    decoration: const InputDecoration(labelText: 'Counts toward'),
     items: [
-      for (final entry in choices.entries) DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+      const DropdownMenuItem(value: '', child: Text('None')),
+      for (final category in leaves) DropdownMenuItem(value: category.id, child: Text(category.name)),
     ],
     onChanged: (id) {
-      if (id == null) {
-        return;
+      if (id == null || id.isEmpty) {
+        onSelected(null);
+      } else {
+        onSelected(id);
       }
-      onSelected(id.isEmpty ? null : id);
+    },
+  );
+}
+
+Widget _groupedCategoryMenu({
+  required BudgetStore store,
+  required String? value,
+  required ValueChanged<String> onSelected,
+}) {
+  final sections = _expenseCategoryGroups(store);
+  final leafIds = {for (final section in sections) for (final category in section.categories) category.id};
+  if (value != null && !leafIds.contains(value)) {
+    for (final category in store.categories) {
+      if (category.id == value && category.kind == 'expense' && !leafIds.contains(category.id)) {
+        sections.add(_CategorySection('Other', [category]));
+        leafIds.add(category.id);
+        break;
+      }
+    }
+  }
+  final selected = leafIds.contains(value) ? value : null;
+  return DropdownButtonFormField<String>(
+    key: ValueKey('category-$selected-${leafIds.join()}'),
+    initialValue: selected,
+    hint: const Text('Choose a category'),
+    decoration: const InputDecoration(labelText: 'Category'),
+    items: [
+      for (final section in sections) ...[
+        DropdownMenuItem(
+          enabled: false,
+          value: '__header-${section.title}',
+          child: Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(section.title, style: const TextStyle(fontWeight: FontWeight.w700)),
+                const Divider(height: 8),
+              ],
+            ),
+          ),
+        ),
+        for (final category in section.categories)
+          DropdownMenuItem(
+            value: category.id,
+            child: Padding(
+              padding: const EdgeInsets.only(left: 12),
+              child: Text(category.name),
+            ),
+          ),
+      ],
+    ],
+    onChanged: (id) {
+      if (id != null && !id.startsWith('__header-')) {
+        onSelected(id);
+      }
     },
   );
 }
@@ -5090,21 +5558,9 @@ List<Category> _transactionCategories(BudgetStore store, String kind) {
   if (kind != 'expense') {
     return const [];
   }
-  bool matches(Category category) => category.kind == kind && !category.hidden;
-  final ordered = <Category>[];
-  final seen = <String>{};
-  for (final rule in store.allocations) {
-    for (final category in store.categories) {
-      final inRule = category.id == rule.categoryId || category.budgetCategoryId == rule.categoryId;
-      if (inRule && matches(category) && seen.add(category.id)) {
-        ordered.add(category);
-      }
-    }
-  }
-  if (ordered.isNotEmpty) {
-    return ordered;
-  }
-  return store.categories.where(matches).toList();
+  return [
+    for (final section in _expenseCategoryGroups(store)) ...section.categories,
+  ];
 }
 
 const _moneyCentsError = 'Use dollars and cents, like 0.00';
@@ -5134,6 +5590,123 @@ class _MoneyField extends StatelessWidget {
       keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
       inputFormatters: const [MoneyCentsFormatter()],
       onChanged: onChanged,
+    );
+  }
+}
+
+class TransactionRulesScreen extends StatefulWidget {
+  const TransactionRulesScreen({super.key, required this.store});
+
+  final BudgetStore store;
+
+  @override
+  State<TransactionRulesScreen> createState() => _TransactionRulesScreenState();
+}
+
+class _TransactionRulesScreenState extends State<TransactionRulesScreen> {
+  List<PayeeRule> _rules = [];
+  var _loading = true;
+  var _busy = false;
+
+  BudgetStore get store => widget.store;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    setState(() => _loading = true);
+    try {
+      final rules = await store.listPayeeRules();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _rules = rules;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _loading = false);
+    }
+  }
+
+  String _kindLabel(String kind) {
+    return switch (kind) {
+      'income' => 'Income',
+      'transfer' => 'Transfer',
+      'debt_payment' => 'Debt payment',
+      'ignore' => 'Ignore',
+      _ => 'Expense',
+    };
+  }
+
+  String _subtitle(PayeeRule rule) {
+    final kind = _kindLabel(rule.kind);
+    final parts = <String>[kind];
+    if (rule.kind == 'expense') {
+      parts.add(rule.categoryName ?? 'Uncategorized');
+    }
+    if (rule.destAccountName != null) {
+      parts.add(rule.destAccountName!);
+    }
+    return parts.join(' · ');
+  }
+
+  Future<void> _delete(PayeeRule rule) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete ${rule.matchText}?'),
+        content: const Text('Later imports that contain this text will not get this type or category automatically.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    setState(() => _busy = true);
+    await store.deletePayeeRule(rule.id);
+    await _reload();
+    if (mounted) {
+      setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        Text(
+          'When a payee contains the match text, new and similar transactions get this type and category. The longest match wins.',
+          style: Theme.of(context).textTheme.bodyLarge,
+        ),
+        const SizedBox(height: 24),
+        if (_loading)
+          const Center(child: CircularProgressIndicator())
+        else if (_rules.isEmpty)
+          const Text('No transaction rules yet. Add one when you save a transaction.')
+        else
+          for (final rule in _rules)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(rule.matchText),
+              subtitle: Text(_subtitle(rule)),
+              trailing: IconButton(
+                tooltip: 'Delete ${rule.matchText}',
+                onPressed: _busy ? null : () => _delete(rule),
+                icon: const Icon(Icons.delete_outline),
+              ),
+            ),
+      ],
     );
   }
 }

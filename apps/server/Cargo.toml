@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 async-stream = "0.3"
 axum = "0.8"
+base64 = "0.22"
 budget_core = { path = "../../crates/core" }
 csv = "1"
 db = { path = "../../crates/db" }

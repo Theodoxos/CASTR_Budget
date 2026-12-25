@@ -11,7 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use budget_core::current_period;
 use db::{
@@ -82,6 +82,7 @@ struct AccountOut {
     external_id: Option<String>,
     credit_limit_cents: Option<i64>,
     closed: bool,
+    category_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -185,15 +186,20 @@ struct AccountIn {
     opening_balance_cents: i64,
     #[serde(default)]
     credit_limit_cents: Option<i64>,
+    #[serde(default)]
+    category_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct AccountPatch {
     name: Option<String>,
+    kind: Option<String>,
     opening_balance_cents: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_optional_update")]
     credit_limit_cents: Option<Option<i64>>,
     closed: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_update")]
+    category_id: Option<Option<String>>,
 }
 
 fn deserialize_optional_update<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -278,8 +284,12 @@ struct TransactionPatch {
     payee: Option<String>,
     posted_on: Option<String>,
     note: Option<String>,
+    kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_update")]
     category_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_update")]
+    counterparty_account_id: Option<Option<String>>,
+    match_rule: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -330,7 +340,17 @@ struct RecurringPut {
 #[derive(Deserialize)]
 struct SimplefinIn {
     label: String,
-    access_url: String,
+    setup_token: String,
+}
+
+#[derive(Serialize)]
+struct ConnectionCreatedOut {
+    id: String,
+    provider: String,
+    label: String,
+    added: u32,
+    skipped: u32,
+    errors: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -364,6 +384,8 @@ fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/categories/{id}", patch(patch_category).delete(delete_category))
         .route("/payees", get(list_payees).post(create_payee))
         .route("/payees/{id}", patch(patch_payee))
+        .route("/payee-rules", get(list_payee_rules))
+        .route("/payee-rules/{id}", delete(delete_payee_rule))
         .route("/allocations", get(list_allocations).put(put_allocations))
         .route("/budget", get(get_budget).put(put_budget))
         .route("/summary", get(get_summary))
@@ -554,6 +576,7 @@ async fn create_account(
         opening_balance_cents: body.opening_balance_cents,
         external_id: None,
         credit_limit_cents: body.credit_limit_cents,
+        category_id: body.category_id,
     })?;
     Ok(Json(account_out(account.clone(), account.opening_balance_cents)))
 }
@@ -585,6 +608,8 @@ async fn patch_account(
         body.opening_balance_cents,
         body.credit_limit_cents,
         body.closed,
+        body.kind,
+        body.category_id,
     )?;
     let account = db.account(&id)?;
     let balance_cents = db
@@ -711,6 +736,17 @@ async fn patch_payee(
         id: payee.id,
         name: payee.name,
     }))
+}
+
+async fn list_payee_rules(State(state): State<AppState>) -> Result<Json<Vec<db::PayeeRule>>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(db.list_payee_rules()?))
+}
+
+async fn delete_payee_rule(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    let db = state.lock_db()?;
+    db.delete_payee_rule(&id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_allocations(State(state): State<AppState>) -> Result<Json<Vec<db::AllocationRule>>, ApiError> {
@@ -855,7 +891,16 @@ async fn patch_transaction(
     Json(body): Json<TransactionPatch>,
 ) -> Result<Json<TransactionOut>, ApiError> {
     let db = state.lock_db()?;
-    let transaction = db.update_transaction(id.as_str(), body.payee, body.posted_on, body.note, body.category_id)?;
+    let transaction = db.update_transaction(
+        id.as_str(),
+        body.payee,
+        body.posted_on,
+        body.note,
+        body.category_id,
+        body.kind,
+        body.counterparty_account_id,
+        body.match_rule,
+    )?;
     Ok(Json(transaction_out(transaction)))
 }
 
@@ -967,14 +1012,25 @@ async fn list_connections(State(state): State<AppState>) -> Result<Json<Vec<Conn
 async fn create_simplefin(
     State(state): State<AppState>,
     Json(body): Json<SimplefinIn>,
-) -> Result<Json<ConnectionOut>, ApiError> {
-    let secret = serde_json::json!({"access_url": body.access_url}).to_string();
-    let db = state.lock_db()?;
-    let row = db.create_connection("simplefin", &body.label, &secret)?;
-    Ok(Json(ConnectionOut {
+) -> Result<Json<ConnectionCreatedOut>, ApiError> {
+    let access_url = sync::claim_access_url(&state.http, &body.setup_token).await?;
+    let secret = serde_json::json!({ "access_url": access_url }).to_string();
+    let row = {
+        let db = state.lock_db()?;
+        db.create_connection("simplefin", &body.label, &secret)?
+    };
+    let (remote, extra_skipped) = sync::fetch_remote(&state.http, "simplefin", &secret).await?;
+    let report = {
+        let db = state.lock_db()?;
+        sync::import_remote(&db, remote, extra_skipped)?
+    };
+    Ok(Json(ConnectionCreatedOut {
         id: row.id,
         provider: row.provider,
         label: row.label,
+        added: report.added,
+        skipped: report.skipped,
+        errors: report.errors,
     }))
 }
 
@@ -1006,9 +1062,9 @@ async fn sync_one(
         let row = db.connection(&id)?;
         (row.provider, row.secret)
     };
-    let remote = sync::fetch_remote(&state.http, &provider, &secret).await?;
+    let (remote, extra_skipped) = sync::fetch_remote(&state.http, &provider, &secret).await?;
     let db = state.lock_db()?;
-    Ok(Json(sync::import_remote(&db, remote)?))
+    Ok(Json(sync::import_remote(&db, remote, extra_skipped)?))
 }
 
 async fn tool_recurring(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -1081,6 +1137,7 @@ fn account_out(account: db::Account, balance_cents: i64) -> AccountOut {
         external_id: account.external_id,
         credit_limit_cents: account.credit_limit_cents,
         closed: account.closed,
+        category_id: account.category_id,
     }
 }
 
@@ -1204,10 +1261,6 @@ async fn main() {
     let path = data_file();
     let db = match Db::open(&path).and_then(|db| {
         db.migrate()?;
-        let seeded = db.seed_november_2026()?;
-        if seeded > 0 {
-            println!("Seeded {seeded} November 2026 demo transactions");
-        }
         Ok(db)
     }) {
         Ok(db) => db,
@@ -1394,7 +1447,7 @@ mod tests {
             .unwrap();
         assert_eq!(needs["planned_cents"], 50_000);
         assert!(!summary["weeks"].as_array().unwrap().is_empty());
-        assert_eq!(summary["uncategorized"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["uncategorized"].as_array().unwrap().len(), 0);
 
         let payees = app
             .oneshot(

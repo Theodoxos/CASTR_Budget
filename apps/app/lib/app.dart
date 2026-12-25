@@ -88,6 +88,8 @@ class _BudgetAppState extends State<BudgetApp> {
                   _openSettingsPage(context, 'Budget Settings', SettingsScreen(store: widget.store));
                 } else if (value == 'visual') {
                   _openSettingsPage(context, 'Visual Settings', VisualSettingsScreen(store: widget.store));
+                } else if (value == 'rules') {
+                  _openSettingsPage(context, 'Transaction Rules', TransactionRulesScreen(store: widget.store));
                 } else if (value == 'backup') {
                   _openSettingsPage(context, 'Backup', BackupScreen(store: widget.store));
                 }
@@ -95,6 +97,7 @@ class _BudgetAppState extends State<BudgetApp> {
               itemBuilder: (context) => const [
                 PopupMenuItem(value: 'budget', child: Text('Budget Settings')),
                 PopupMenuItem(value: 'visual', child: Text('Visual Settings')),
+                PopupMenuItem(value: 'rules', child: Text('Transaction Rules')),
                 PopupMenuItem(value: 'backup', child: Text('Backup')),
               ],
               child: const Padding(

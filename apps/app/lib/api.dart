@@ -44,12 +44,14 @@ class BudgetApi {
     required String kind,
     required int openingBalanceCents,
     int? creditLimitCents,
+    String? categoryId,
   }) async {
     final body = await _post('/accounts', {
       'name': name,
       'kind': kind,
       'opening_balance_cents': openingBalanceCents,
       'credit_limit_cents': creditLimitCents,
+      'category_id': categoryId,
     });
     return Account.fromJson(body as Map<String, dynamic>);
   }
@@ -94,6 +96,16 @@ class BudgetApi {
   Future<Category> updateCategory(String id, Map<String, dynamic> payload) async {
     final body = await _send('PATCH', '/categories/$id', payload);
     return Category.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<List<PayeeRule>> payeeRules() async {
+    final body = await _get('/payee-rules');
+    return (body as List<dynamic>).map((item) => PayeeRule.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
+  Future<void> deletePayeeRule(String id) async {
+    final response = await _client.delete(_uri('/payee-rules/$id'), headers: _headers);
+    _expect(response, const {200, 204});
   }
 
   Future<List<AllocationRule>> allocations() async {
@@ -153,13 +165,6 @@ class BudgetApi {
         .toList();
   }
 
-  Future<List<TransactionRecord>> allTransactions() async {
-    final body = await _get('/transactions');
-    return (body as List<dynamic>)
-        .map((item) => TransactionRecord.fromJson(item as Map<String, dynamic>))
-        .toList();
-  }
-
   Future<TransactionRecord> createTransaction(Map<String, dynamic> payload) async {
     final body = await _post('/transactions', payload);
     return TransactionRecord.fromJson(body as Map<String, dynamic>);
@@ -207,9 +212,16 @@ class BudgetApi {
         .toList();
   }
 
-  Future<BankConnection> createSimplefin({required String label, required String accessUrl}) async {
-    final body = await _post('/connections/simplefin', {'label': label, 'access_url': accessUrl});
-    return BankConnection.fromJson(body as Map<String, dynamic>);
+  Future<({BankConnection connection, ImportResult import})> createSimplefin({
+    required String label,
+    required String setupToken,
+  }) async {
+    final body = await _post('/connections/simplefin', {'label': label, 'setup_token': setupToken});
+    final json = body as Map<String, dynamic>;
+    return (
+      connection: BankConnection.fromJson(json),
+      import: ImportResult.fromJson(json),
+    );
   }
 
   Future<BankConnection> createGocardless({
