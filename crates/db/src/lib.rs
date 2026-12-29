@@ -339,7 +339,6 @@ pub struct ImportRow {
     pub external_id: String,
 }
 
-#[allow(dead_code)]
 struct ImportMatch {
     kind: TxKind,
     category_id: Option<String>,
@@ -1935,6 +1934,55 @@ impl Db {
         Ok(transaction)
     }
 
+    fn transaction_by_external(&self, external_id: &str) -> Result<Option<Transaction>, DbError> {
+        let mut transaction = self
+            .conn
+            .query_row(
+                "SELECT t.id, t.account_id, t.posted_on, p.name, t.amount_cents, t.kind, t.category_id,
+                        t.counterparty_account_id, t.note, t.external_id
+                 FROM transactions t
+                 JOIN payees p ON p.id = t.payee_id
+                 WHERE t.external_id = ?1",
+                [external_id],
+                map_transaction,
+            )
+            .optional()?;
+        if let Some(item) = transaction.as_mut() {
+            self.attach_splits(std::slice::from_mut(item))?;
+        }
+        Ok(transaction)
+    }
+
+    fn apply_rule_to_existing_import(&self, external_id: &str, row: &ImportRow) -> Result<(), DbError> {
+        let Some(current) = self.transaction_by_external(external_id)? else {
+            return Ok(());
+        };
+        if current.kind != "expense" || current.category_id.is_some() || !current.splits.is_empty() {
+            return Ok(());
+        }
+        if self.lookup_import_match(&row.payee)?.is_none() {
+            return Ok(());
+        }
+        let (kind, category_id, dest) = self.apply_payee_rule(row);
+        if kind.as_str() == current.kind
+            && category_id == current.category_id
+            && dest == current.counterparty_account_id
+        {
+            return Ok(());
+        }
+        self.update_transaction(
+            &current.id,
+            None,
+            None,
+            None,
+            Some(category_id),
+            Some(kind.as_str().to_string()),
+            Some(dest),
+            None,
+        )?;
+        Ok(())
+    }
+
     pub fn apply_import(&self, rows: &[ImportRow]) -> Result<ImportReport, DbError> {
         let mut report = ImportReport::default();
         for row in rows {
@@ -1952,17 +2000,19 @@ impl Db {
                 )
                 .optional()?;
             if exists.is_some() {
+                self.apply_rule_to_existing_import(&row.external_id, row)?;
                 report.skipped += 1;
                 continue;
             }
+            let (kind, category_id, counterparty_account_id) = self.apply_payee_rule(row);
             let new = NewTransaction {
                 account_id: row.account_id.clone(),
                 posted_on: row.posted_on.clone(),
                 payee: row.payee.clone(),
                 amount_cents: row.amount_cents,
-                kind: row.kind.as_str().to_string(),
-                category_id: None,
-                counterparty_account_id: None,
+                kind: kind.as_str().to_string(),
+                category_id,
+                counterparty_account_id,
                 note: String::new(),
                 external_id: Some(row.external_id.clone()),
                 require_category: false,
@@ -2701,7 +2751,6 @@ impl Db {
         })
     }
 
-    #[allow(dead_code)]
     fn apply_payee_rule(
         &self,
         row: &ImportRow,
@@ -2733,7 +2782,6 @@ impl Db {
         (rule.kind, category_id, counterparty_account_id)
     }
 
-    #[allow(dead_code)]
     fn lookup_import_match(&self, payee: &str) -> Result<Option<ImportMatch>, DbError> {
         let haystack = payee.to_lowercase();
         let normalized = normalize_payee(payee);
@@ -4077,7 +4125,7 @@ mod tests {
     }
 
     #[test]
-    fn import_does_not_apply_a_learned_payee_category() {
+    fn import_applies_a_learned_payee_category() {
         let db = temp_db();
         let checking = db
             .create_account(NewAccount {
@@ -4129,7 +4177,7 @@ mod tests {
             .find(|tx| tx.external_id.as_deref() == Some("simplefin:sb2"))
             .unwrap();
         assert_eq!(imported.payee, "STARBUCKS #1234");
-        assert_eq!(imported.category_id, None);
+        assert_eq!(imported.category_id.as_deref(), Some(dining.id.as_str()));
         assert_eq!(imported.kind, "expense");
     }
 
@@ -4204,8 +4252,8 @@ mod tests {
         let txs = db.list_transactions(None, None).unwrap();
         let second = txs.iter().find(|tx| tx.external_id.as_deref() == Some("simplefin:cb2")).unwrap();
         let third = txs.iter().find(|tx| tx.external_id.as_deref() == Some("simplefin:cb3")).unwrap();
-        assert_eq!(second.category_id, None);
-        assert_eq!(third.category_id, None);
+        assert_eq!(second.category_id.as_deref(), Some(investing.id.as_str()));
+        assert_eq!(third.category_id.as_deref(), Some(investing.id.as_str()));
         let rules = db.list_payee_rules().unwrap();
         let coinbase = rules
             .iter()
@@ -4247,6 +4295,83 @@ mod tests {
         .unwrap();
         let imported = db.list_transactions(None, None).unwrap().pop().unwrap();
         assert_eq!(imported.category_id, None);
+        assert_eq!(imported.kind, "expense");
+    }
+
+    #[test]
+    fn import_applies_rules_to_existing_uncategorized_rows() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+            })
+            .unwrap();
+        let dining = db
+            .create_category(NewCategory {
+                name: "Dining".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.apply_import(&[ImportRow {
+            account_id: checking.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "STARBUCKS #1234".into(),
+            amount_cents: 650,
+            kind: TxKind::Expense,
+            category_id: None,
+            counterparty_account_id: None,
+            external_id: "simplefin:sb2".into(),
+        }])
+        .unwrap();
+        let first = db
+            .create_transaction(NewTransaction {
+                account_id: checking.id.clone(),
+                posted_on: "2026-12-01".into(),
+                payee: "Starbucks".into(),
+                amount_cents: 500,
+                kind: "expense".into(),
+                category_id: Some(dining.id.clone()),
+                counterparty_account_id: None,
+                note: String::new(),
+                external_id: None,
+                require_category: false,
+                splits: Vec::new(),
+            })
+            .unwrap();
+        db.update_transaction(
+            &first.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Starbucks".into()),
+        )
+        .unwrap();
+        db.apply_import(&[ImportRow {
+            account_id: checking.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "STARBUCKS #1234".into(),
+            amount_cents: 650,
+            kind: TxKind::Expense,
+            category_id: None,
+            counterparty_account_id: None,
+            external_id: "simplefin:sb2".into(),
+        }])
+        .unwrap();
+        let imported = db
+            .list_transactions(None, None)
+            .unwrap()
+            .into_iter()
+            .find(|tx| tx.external_id.as_deref() == Some("simplefin:sb2"))
+            .unwrap();
+        assert_eq!(imported.category_id.as_deref(), Some(dining.id.as_str()));
         assert_eq!(imported.kind, "expense");
     }
 
