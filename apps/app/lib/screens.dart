@@ -2437,7 +2437,7 @@ class _BudgetScreenState extends State<BudgetScreen> {
       final nested = summary.envelopes.where((line) => line.budgetCategoryId == rule.categoryId).toList();
       final expanded = store.expandedBudgetCategories[rule.categoryId] ?? false;
       final plannedMonth = rule.plannedCents;
-      final rawCarryover = rule.carryoverCents;
+      final rawCarryover = rule.role == 'savings' ? null : rule.carryoverCents;
       final carryover = (rawCarryover == null || rawCarryover < 0) ? 0 : rawCarryover;
       final availableMonth = plannedMonth + carryover;
       final planned = _mode == 0 ? plannedMonth : (plannedMonth * fraction).round();
@@ -4662,8 +4662,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
       for (final category in widget.store.categories.where(
         (category) => category.kind == 'expense' && category.budgetCategoryId != null,
       ))
-        category.id: _isHybrid(saved) && type == saved ? category.carryOver : true,
+        category.id: _savingsParent(category)
+            ? false
+            : (_isHybrid(saved) && type == saved ? category.carryOver : true),
     };
+  }
+
+  bool _savingsParent(Category category) {
+    return widget.store.allocations.any(
+      (rule) => rule.categoryId == category.budgetCategoryId && rule.role == 'savings',
+    );
+  }
+
+  bool _savingsRule(String? parentId) {
+    return widget.store.allocations.any(
+      (rule) => rule.categoryId == parentId && rule.role == 'savings',
+    ) ||
+        _rules.any((rule) => rule.categoryId == parentId && rule.role == 'savings');
   }
 
   String? _categoryIdNamed(String name) {
@@ -4735,7 +4750,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     setState(() {
-      _carry[category.id] = true;
+      _carry[category.id] = !_savingsRule(parentId ?? result.parentId);
       _nestedAmounts[category.id] = TextEditingController();
     });
   }
@@ -4967,15 +4982,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _nestedErrors.remove(category.id);
                 }),
               ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Rollover'),
-              value: _carry[category.id] ?? false,
-              onChanged: (value) => setState(() {
-                _dirty = true;
-                _carry[category.id] = value;
-              }),
-            ),
+            if (!_savingsParent(category))
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Rollover'),
+                value: _carry[category.id] ?? false,
+                onChanged: (value) => setState(() {
+                  _dirty = true;
+                  _carry[category.id] = value;
+                }),
+              ),
           ],
         ),
       ),

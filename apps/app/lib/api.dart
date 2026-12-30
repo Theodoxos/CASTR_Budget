@@ -26,12 +26,26 @@ class BudgetApi {
   }
 
   Future<bool> health() async {
-    final response = await _client.get(_uri('/health'));
-    if (response.statusCode != 200) {
-      return false;
+    final body = await healthBody();
+    return body != null && body['status'] == 'ok';
+  }
+
+  Future<Map<String, dynamic>?> healthBody() async {
+    try {
+      final response = await _client.get(_uri('/health'));
+      if (response.statusCode != 200) {
+        return null;
+      }
+      return jsonDecode(response.body) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
     }
-    final body = jsonDecode(response.body) as Map<String, dynamic>;
-    return body['status'] == 'ok';
+  }
+
+  Future<String?> healthDataDir() async {
+    final body = await healthBody();
+    final value = body?['data_dir'];
+    return value is String && value.isNotEmpty ? value : null;
   }
 
   Future<List<Account>> accounts() async {

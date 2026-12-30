@@ -1,4 +1,4 @@
-# budget_app
+# CASTR_Budget
 
 A new Flutter project.
 

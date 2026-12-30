@@ -60,7 +60,7 @@ class _BudgetAppState extends State<BudgetApp> with WidgetsBindingObserver {
       Icons.account_balance,
     ];
     return MaterialApp(
-      title: 'Budget',
+      title: 'CASTR_Budget',
       theme: budgetTheme(),
       builder: (context, child) {
         return MediaQuery(
@@ -79,14 +79,15 @@ class _BudgetAppState extends State<BudgetApp> with WidgetsBindingObserver {
             alignment: Alignment.centerLeft,
           ),
           actions: [
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(store.serverUp ? 'Server up' : 'Server down'),
-            ),
-            IconButton(
-              tooltip: 'Check server',
-              onPressed: store.checkHealth,
-              icon: const Icon(Icons.wifi_tethering),
+            Tooltip(
+              message: store.serverUp ? 'Stop the local server' : 'Start the local server',
+              child: TextButton.icon(
+                onPressed: store.serverBusy ? null : store.toggleServer,
+                icon: Icon(
+                  store.serverUp ? Icons.wifi_tethering : Icons.wifi_tethering_off,
+                ),
+                label: Text(store.serverUp ? 'Server up' : 'Server down'),
+              ),
             ),
             PopupMenuButton<String>(
               tooltip: 'Settings',

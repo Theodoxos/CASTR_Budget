@@ -3547,7 +3547,11 @@ impl Db {
                     PlanRole::DebtPaydown => !rule.account_ids.is_empty(),
                     PlanRole::Spending => false,
                 };
-                let carryover_cents = hybrid.then(|| carryovers.get(index).copied().unwrap_or(0));
+                let carryover_cents = if hybrid && role != PlanRole::Savings {
+                    Some(carryovers.get(index).copied().unwrap_or(0))
+                } else {
+                    None
+                };
                 let evaluation = evaluate_rule(
                     role,
                     planned,
@@ -3705,7 +3709,7 @@ impl Db {
     }
 
     fn carried_in(&self, category: &Category, period: &str) -> Result<i64, DbError> {
-        if !category.carry_over {
+        if !category.carry_over || self.is_savings_goal_category(&category.id)? {
             return Ok(0);
         }
         let earliest = self.earliest_month()?;
@@ -3785,12 +3789,16 @@ impl Db {
                     rule.amount_cents.unwrap_or(0)
                 };
                 let role = PlanRole::parse(&rule.role)?;
+                if role == PlanRole::Savings {
+                    leftover[index] = 0;
+                    continue;
+                }
                 let actual = match role {
                     PlanRole::Spending => self.rolled_actual(&rule.category_id, "expense", &start, &end)?,
                     PlanRole::Savings => self.savings_transfer_actual(&start, &end)?,
                     PlanRole::DebtPaydown => self.marked_actual(&rule.id, "debt_payment", &start, &end)?,
                 };
-                        leftover[index] = leftover[index]
+                leftover[index] = leftover[index]
                     .saturating_add(planned)
                     .saturating_sub(actual)
                     .max(0);
@@ -5212,6 +5220,38 @@ mod tests {
             .find(|rule| rule.name == "Needs")
             .unwrap();
         assert_eq!(may_needs.carryover_cents, Some(0));
+    }
+
+    #[test]
+    fn savings_does_not_rollover() {
+        let (db, _, _) = hybrid_file();
+        let savings = db.category_by_name("Savings").unwrap().unwrap();
+        let goal = db
+            .create_category(NewCategory {
+                name: "Emergency".into(),
+                kind: "expense".into(),
+            })
+            .unwrap();
+        db.update_category(
+            &goal.id,
+            &CategoryUpdate {
+                name: None,
+                budget_category_id: Some(Some(savings.id.clone())),
+                hidden: None,
+                carry_over: Some(true),
+            },
+        )
+        .unwrap();
+        db.set_budget("2026-04", &[(goal.id.clone(), 50_000)]).unwrap();
+        let may = db.summary("2026-05").unwrap();
+        let may_savings = may.rules.iter().find(|rule| rule.name == "Savings").unwrap();
+        assert_eq!(may_savings.carryover_cents, None);
+        let envelope = may
+            .envelopes
+            .iter()
+            .find(|line| line.category_id == goal.id)
+            .unwrap();
+        assert_eq!(envelope.last_month_cents, 0);
     }
 
     #[test]

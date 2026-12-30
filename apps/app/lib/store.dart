@@ -19,6 +19,7 @@ class BudgetStore extends ChangeNotifier {
   final BudgetApi api;
   String period = currentPeriod();
   bool serverUp = false;
+  bool serverBusy = false;
   bool loading = false;
   String? error;
   String currency = 'USD';
@@ -47,18 +48,56 @@ class BudgetStore extends ChangeNotifier {
     final password = prefs.getString('password') ?? '';
     final store = BudgetStore(BudgetApi(baseUrl: base, password: password));
     store.textScale = allowedTextScale(prefs.getDouble('textScale'));
-    final startError = await store.embeddedServer.ensureStarted(
-      baseUrl: store.baseUrl,
-      healthy: store.api.health,
-    );
+    final startError = await store._startEmbeddedServer();
     if (startError != null) {
       store.error = startError;
     }
     return store;
   }
 
+  Future<String?> _startEmbeddedServer() {
+    return embeddedServer.ensureStarted(
+      baseUrl: api.baseUrl.trim().isEmpty ? 'http://127.0.0.1:8787' : api.baseUrl,
+      healthy: api.health,
+      healthDataDir: api.healthDataDir,
+      onBound: (url) => api.baseUrl = url,
+    );
+  }
+
   void stopEmbeddedServer() {
     embeddedServer.stop();
+  }
+
+  Future<void> toggleServer() async {
+    if (serverBusy) {
+      return;
+    }
+    serverBusy = true;
+    notifyListeners();
+    try {
+      if (serverUp) {
+        stopEmbeddedServer();
+        for (var i = 0; i < 20; i++) {
+          if (!await api.health()) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        serverUp = await api.health();
+        error = serverUp ? 'The server is still running outside this app.' : null;
+        return;
+      }
+      final startError = await _startEmbeddedServer();
+      if (startError != null) {
+        error = startError;
+        serverUp = false;
+        return;
+      }
+      await refresh();
+    } finally {
+      serverBusy = false;
+      notifyListeners();
+    }
   }
 
   @override

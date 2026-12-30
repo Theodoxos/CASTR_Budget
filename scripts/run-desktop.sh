@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-DATA="${XDG_DATA_HOME:-$HOME/.local/share}/budget"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/CASTR_Budget"
 mkdir -p "$DATA"
 
 VENV="$ROOT/.venv"

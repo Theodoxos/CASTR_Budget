@@ -1,4 +1,4 @@
-# Budget
+# CASTR_Budget
 
 A local budgeting app. The Flutter client talks to a Rust server. The server owns one SQLite file.
 
@@ -16,13 +16,13 @@ cargo build -p server
 flutter run -d windows
 ```
 
-The app starts `server.exe` itself when nothing is already listening on `http://127.0.0.1:8787`. In this source tree it uses `data/budget.db`. A packaged copy of `budget_app.exe` with `server.exe` beside it uses `%APPDATA%\Budget`. If you already have `cargo run -p server` in another terminal, the app uses that process instead of starting a second one.
+The app starts `server.exe` itself when nothing is already listening on `http://127.0.0.1:8787`. In this source tree it uses `data/budget.db`. A packaged copy of `CASTR_Budget.exe` with `server.exe` beside it uses `%APPDATA%\CASTR_Budget`. If you already have `cargo run -p server` in another terminal, the app uses that process instead of starting a second one.
 
 On Windows, plugin builds need Developer Mode so Flutter can create symlinks (`start ms-settings:developers`). The same UI is also served by the server after `flutter build web` when `BUDGET_WEB_DIR` points at `apps/app/build/web`.
 
 The first start creates the tables in the database file. If the file is missing, the server creates it.
 
-`scripts/run-desktop.ps1` builds the server and runs the Windows app. `scripts/run-desktop.sh` still starts the server, then the Linux or macOS app, with data under `~/.local/share/budget`.
+`scripts/run-desktop.ps1` builds the server and runs the Windows app. `scripts/run-desktop.sh` still starts the server, then the Linux or macOS app, with data under `~/.local/share/CASTR_Budget`.
 
 To build a folder you can zip and run without Rust or Flutter:
 
@@ -31,7 +31,19 @@ cargo build -p server --release
 flutter build windows
 ```
 
-`server.exe` is copied next to `budget_app.exe` in `apps/app/build/windows/x64/runner/Release`.
+`server.exe` is copied next to `CASTR_Budget.exe` in `apps/app/build/windows/x64/runner/Release`.
+
+## Windows installer
+
+The installer lets the user pick the install folder and whether to add a desktop shortcut. Start Menu entry is always created. Budget data stays in `%APPDATA%\CASTR_Budget`, not the install folder.
+
+Install [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`), then from the repository root:
+
+```
+powershell -File scripts\package-windows.ps1
+```
+
+That builds the release server and app, then writes `dist\CASTR_Budget_Setup_1.0.0.exe`.
 
 ## Server settings
 

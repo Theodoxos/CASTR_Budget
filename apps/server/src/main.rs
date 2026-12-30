@@ -431,7 +431,17 @@ fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({"status": "ok"}))
+    Json(json!({"status": "ok", "data_dir": displayed_data_dir()}))
+}
+
+fn displayed_data_dir() -> String {
+    let raw = std::env::var("BUDGET_DATA_DIR").unwrap_or_else(|_| "data".into());
+    let path = std::fs::canonicalize(&raw).unwrap_or_else(|_| PathBuf::from(&raw));
+    let value = path.to_string_lossy();
+    value
+        .strip_prefix(r"\\?\")
+        .unwrap_or(value.as_ref())
+        .to_string()
 }
 
 async fn require_password(
