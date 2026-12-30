@@ -1,4 +1,3 @@
-mod assistant;
 #[allow(dead_code)]
 mod csv_import;
 mod sync;
@@ -15,8 +14,8 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use budget_core::current_period;
 use db::{
-    ChatMessage, CategoryUpdate, Db, ImportReport, NewAccount, NewAllocation, NewCategory,
-    NewRecurring, NewSplit, NewTransaction, SettingsUpdate,
+    CategoryUpdate, Db, ImportReport, NewAccount, NewAllocation, NewCategory, NewRecurring,
+    NewSplit, NewTransaction, SettingsUpdate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,11 +26,8 @@ use tower_http::services::{ServeDir, ServeFile};
 pub struct AppState {
     pub db: Arc<Mutex<Db>>,
     pub password: Option<String>,
-    pub internal_token: String,
     pub port: u16,
-    pub assistant_port: u16,
     pub http: reqwest::Client,
-    pub assistant_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -83,6 +79,7 @@ struct AccountOut {
     credit_limit_cents: Option<i64>,
     closed: bool,
     category_id: Option<String>,
+    crypto_amount: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -188,6 +185,8 @@ struct AccountIn {
     credit_limit_cents: Option<i64>,
     #[serde(default)]
     category_id: Option<String>,
+    #[serde(default)]
+    crypto_amount: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +199,8 @@ struct AccountPatch {
     closed: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_optional_update")]
     category_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_update")]
+    crypto_amount: Option<Option<String>>,
 }
 
 fn deserialize_optional_update<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -405,28 +406,15 @@ fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/connections/simplefin", post(create_simplefin))
         .route("/connections/gocardless", post(create_gocardless))
         .route("/connections/{id}/sync", post(sync_one))
-        .route("/chat", post(post_chat))
-        .route("/chat/{thread_id}", get(get_chat))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_password,
         ))
         .with_state(state.clone());
 
-    let internal = Router::new()
-        .route("/internal/tools/recurring", get(tool_recurring))
-        .route("/internal/tools/debt", get(tool_debt))
-        .route("/internal/tools/budget", get(tool_budget))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_token,
-        ))
-        .with_state(state.clone());
-
     let mut app = Router::new()
         .route("/health", get(health))
         .merge(api)
-        .merge(internal)
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -467,22 +455,6 @@ async fn require_password(
         }
     }
     next.run(request).await
-}
-
-async fn require_token(
-    State(state): State<AppState>,
-    request: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    let presented = request
-        .headers()
-        .get("x-internal-token")
-        .and_then(|value| value.to_str().ok());
-    if presented == Some(state.internal_token.as_str()) {
-        next.run(request).await
-    } else {
-        error(StatusCode::UNAUTHORIZED, "internal token rejected").into_response()
-    }
 }
 
 fn settings_out(settings: db::Settings) -> SettingsOut {
@@ -577,6 +549,7 @@ async fn create_account(
         external_id: None,
         credit_limit_cents: body.credit_limit_cents,
         category_id: body.category_id,
+        crypto_amount: body.crypto_amount,
     })?;
     Ok(Json(account_out(account.clone(), account.opening_balance_cents)))
 }
@@ -610,6 +583,7 @@ async fn patch_account(
         body.closed,
         body.kind,
         body.category_id,
+        body.crypto_amount,
     )?;
     let account = db.account(&id)?;
     let balance_cents = db
@@ -1067,66 +1041,6 @@ async fn sync_one(
     Ok(Json(sync::import_remote(&db, remote, extra_skipped)?))
 }
 
-async fn tool_recurring(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let db = state.lock_db()?;
-    db.apply_due_recurring()?;
-    let rules = db.list_recurring()?;
-    let detected = db.detected_recurring()?;
-    Ok(Json(json!({
-        "rules": rules.iter().map(|rule| json!({
-            "payee": rule.payee,
-            "amount_cents": rule.amount_cents,
-            "cadence": rule.cadence,
-            "next_on": rule.next_on,
-            "active": rule.active
-        })).collect::<Vec<_>>(),
-        "detected": detected.iter().map(|item| json!({
-            "payee": item.payee,
-            "months": item.months,
-            "total_cents": item.total_cents
-        })).collect::<Vec<_>>()
-    })))
-}
-
-async fn tool_debt(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let db = state.lock_db()?;
-    let accounts = db.balances()?;
-    Ok(Json(json!({
-        "accounts": accounts.into_iter().filter(|(account, _)| {
-            account.kind == "credit" || account.kind == "loan"
-        }).map(|(account, owed_cents)| json!({
-            "name": account.name,
-            "kind": account.kind,
-            "owed_cents": owed_cents
-        })).collect::<Vec<_>>()
-    })))
-}
-
-async fn tool_budget(
-    State(state): State<AppState>,
-    Query(query): Query<PeriodQuery>,
-) -> Result<Json<BudgetOut>, ApiError> {
-    budget_for(&state, query.period)
-}
-
-async fn post_chat(
-    State(state): State<AppState>,
-    Json(body): Json<assistant::ChatRequest>,
-) -> Response {
-    match assistant::chat(state, body).await {
-        Ok(sse) => sse.into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn get_chat(
-    State(state): State<AppState>,
-    Path(thread_id): Path<String>,
-) -> Result<Json<Vec<ChatMessage>>, ApiError> {
-    let db = state.lock_db()?;
-    Ok(Json(db.list_chat(&thread_id)?))
-}
-
 fn account_out(account: db::Account, balance_cents: i64) -> AccountOut {
     AccountOut {
         id: account.id,
@@ -1138,6 +1052,7 @@ fn account_out(account: db::Account, balance_cents: i64) -> AccountOut {
         credit_limit_cents: account.credit_limit_cents,
         closed: account.closed,
         category_id: account.category_id,
+        crypto_amount: account.crypto_amount,
     }
 }
 
@@ -1229,18 +1144,11 @@ fn data_file() -> PathBuf {
 }
 
 fn build_state(db: Db, port: u16, password: Option<String>) -> AppState {
-    let assistant_port = std::env::var("ASSISTANT_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8790);
     AppState {
         db: Arc::new(Mutex::new(db)),
         password: password.filter(|value| !value.is_empty()),
-        internal_token: uuid::Uuid::new_v4().to_string(),
         port,
-        assistant_port,
         http: reqwest::Client::new(),
-        assistant_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 

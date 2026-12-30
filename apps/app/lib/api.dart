@@ -45,6 +45,7 @@ class BudgetApi {
     required int openingBalanceCents,
     int? creditLimitCents,
     String? categoryId,
+    String? cryptoAmount,
   }) async {
     final body = await _post('/accounts', {
       'name': name,
@@ -52,6 +53,7 @@ class BudgetApi {
       'opening_balance_cents': openingBalanceCents,
       'credit_limit_cents': creditLimitCents,
       'category_id': categoryId,
+      'crypto_amount': cryptoAmount,
     });
     return Account.fromJson(body as Map<String, dynamic>);
   }
@@ -222,57 +224,6 @@ class BudgetApi {
       connection: BankConnection.fromJson(json),
       import: ImportResult.fromJson(json),
     );
-  }
-
-  Future<BankConnection> createGocardless({
-    required String label,
-    required String secretId,
-    required String secretKey,
-    required String requisitionId,
-  }) async {
-    final body = await _post('/connections/gocardless', {
-      'label': label,
-      'secret_id': secretId,
-      'secret_key': secretKey,
-      'requisition_id': requisitionId,
-    });
-    return BankConnection.fromJson(body as Map<String, dynamic>);
-  }
-
-  Stream<Map<String, dynamic>> chat({required String message, String? threadId}) async* {
-    final request = http.Request('POST', _uri('/chat'))
-      ..headers.addAll(_headers)
-      ..body = jsonEncode({'message': message, 'thread_id': threadId});
-    final response = await _client.send(request);
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      final text = await response.stream.bytesToString();
-      throw ApiException(_message(text, response.statusCode));
-    }
-    var buffer = '';
-    await for (final chunk in response.stream.transform(utf8.decoder)) {
-      buffer += chunk;
-      while (buffer.contains('\n\n')) {
-        final index = buffer.indexOf('\n\n');
-        final raw = buffer.substring(0, index);
-        buffer = buffer.substring(index + 2);
-        for (final line in raw.split('\n')) {
-          final trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) {
-            continue;
-          }
-          final payload = trimmed.substring(5).trim();
-          if (payload.isEmpty) {
-            continue;
-          }
-          final decoded = jsonDecode(payload);
-          if (decoded is Map<String, dynamic>) {
-            yield decoded;
-          } else if (decoded is Map) {
-            yield Map<String, dynamic>.from(decoded);
-          }
-        }
-      }
-    }
   }
 
   Future<List<BackupCopy>> backups() async {

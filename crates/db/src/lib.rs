@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use budget_core::{
     account_balance, advance_recurring_on, allocate_percentages, carry_forward, current_period, evaluate_rule,
     month_shares, months_inclusive, nearest_percent, net_worth, normalize_payee, parse_currency, parse_iso_date,
-    parse_period, period_bounds, today_iso, validate_transaction, AccountKind, Cadence, CategoryKind, CoreError,
+    parse_crypto_amount, parse_period, period_bounds, today_iso, validate_transaction, AccountKind, Cadence,
+    CategoryKind,
+    CoreError,
     PlanRole, TxDraft, TxEffect, TxKind, Weekday,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -51,6 +53,7 @@ pub struct Account {
     pub credit_limit_cents: Option<i64>,
     pub closed: bool,
     pub category_id: Option<String>,
+    pub crypto_amount: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +214,8 @@ pub struct SummaryRule {
     pub assigned_cents: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unallocated_cents: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carryover_cents: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -285,6 +290,7 @@ pub struct NewAccount {
     pub external_id: Option<String>,
     pub credit_limit_cents: Option<i64>,
     pub category_id: Option<String>,
+    pub crypto_amount: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -520,6 +526,12 @@ impl Db {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < 8 {
             self.migrate_v8()?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 9 {
+            self.migrate_v9()?;
         }
         Ok(())
     }
@@ -918,6 +930,45 @@ impl Db {
         Ok(())
     }
 
+    fn migrate_v9(&self) -> Result<(), DbError> {
+        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+        self.conn.execute_batch(
+            "
+            CREATE TABLE accounts_v9 (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('checking','savings','cash','credit','loan','crypto')),
+                opening_balance_cents INTEGER NOT NULL,
+                external_id TEXT,
+                created_at TEXT NOT NULL,
+                closed INTEGER NOT NULL DEFAULT 0,
+                connection_id TEXT,
+                bank_balance_cents INTEGER,
+                last_synced_at TEXT,
+                credit_limit_cents INTEGER,
+                category_id TEXT REFERENCES categories(id),
+                crypto_amount TEXT
+            );
+            INSERT INTO accounts_v9 (
+                id, name, kind, opening_balance_cents, external_id, created_at, closed,
+                connection_id, bank_balance_cents, last_synced_at, credit_limit_cents, category_id,
+                crypto_amount
+            )
+            SELECT id, name, kind, opening_balance_cents, external_id, created_at, closed,
+                   connection_id, bank_balance_cents, last_synced_at, credit_limit_cents, category_id,
+                   NULL
+            FROM accounts;
+            DROP TABLE accounts;
+            ALTER TABLE accounts_v9 RENAME TO accounts;
+            CREATE UNIQUE INDEX accounts_external_id
+                ON accounts(external_id) WHERE external_id IS NOT NULL;
+            PRAGMA user_version = 9;
+            ",
+        )?;
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(())
+    }
+
     pub fn settings(&self) -> Result<Settings, DbError> {
         self.conn
             .query_row(
@@ -1123,7 +1174,7 @@ impl Db {
 
     pub fn list_accounts(&self) -> Result<Vec<Account>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id
+            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id, crypto_amount
              FROM accounts ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], map_account)?;
@@ -1140,6 +1191,7 @@ impl Db {
         }
         let credit_limit_cents = validate_credit_limit(kind, new.credit_limit_cents)?;
         let category_id = self.resolve_loan_category(kind, Some(new.category_id), None)?;
+        let crypto_amount = resolve_crypto_amount(kind, Some(new.crypto_amount), None)?;
         let account = Account {
             id: id(),
             name,
@@ -1149,10 +1201,11 @@ impl Db {
             credit_limit_cents,
             closed: false,
             category_id,
+            crypto_amount,
         };
         self.conn.execute(
-            "INSERT INTO accounts (id, name, kind, opening_balance_cents, external_id, credit_limit_cents, created_at, category_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO accounts (id, name, kind, opening_balance_cents, external_id, credit_limit_cents, created_at, category_id, crypto_amount)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 account.id,
                 account.name,
@@ -1161,7 +1214,8 @@ impl Db {
                 account.external_id,
                 account.credit_limit_cents,
                 now_stamp(),
-                account.category_id
+                account.category_id,
+                account.crypto_amount
             ],
         )?;
         Ok(account)
@@ -1176,6 +1230,7 @@ impl Db {
         closed: Option<bool>,
         kind: Option<String>,
         category_id: Option<Option<String>>,
+        crypto_amount: Option<Option<String>>,
     ) -> Result<Account, DbError> {
         let current = self.account(account_id)?;
         let name = match name {
@@ -1187,11 +1242,6 @@ impl Db {
             Some(value) => AccountKind::parse(&value)?,
             None => AccountKind::parse(&current.kind)?,
         };
-        if kind.is_debt() && opening < 0 {
-            return Err(DbError::Message(
-                "a debt account's opening balance is the amount owed and cannot be negative".into(),
-            ));
-        }
         if kind.as_str() != current.kind {
             self.assert_kind_fits_account(account_id, kind)?;
         }
@@ -1205,9 +1255,10 @@ impl Db {
         };
         let closed = closed.unwrap_or(current.closed);
         let category_id = self.resolve_loan_category(kind, category_id, current.category_id)?;
+        let crypto_amount = resolve_crypto_amount(kind, crypto_amount, current.crypto_amount)?;
         self.conn.execute(
-            "UPDATE accounts SET name = ?1, kind = ?2, opening_balance_cents = ?3, credit_limit_cents = ?4, closed = ?5, category_id = ?6 WHERE id = ?7",
-            params![name, kind.as_str(), opening, credit_limit, if closed { 1 } else { 0 }, category_id, account_id],
+            "UPDATE accounts SET name = ?1, kind = ?2, opening_balance_cents = ?3, credit_limit_cents = ?4, closed = ?5, category_id = ?6, crypto_amount = ?7 WHERE id = ?8",
+            params![name, kind.as_str(), opening, credit_limit, if closed { 1 } else { 0 }, category_id, crypto_amount, account_id],
         )?;
         self.account(account_id)
     }
@@ -1256,6 +1307,46 @@ impl Db {
             })?;
         }
         Ok(())
+    }
+
+    fn transfer_category_id(
+        &self,
+        dest: Option<&Account>,
+        requested: Option<String>,
+    ) -> Result<Option<String>, DbError> {
+        let Some(dest) = dest else {
+            return Ok(None);
+        };
+        if !AccountKind::parse(&dest.kind)?.is_savings_like() {
+            return Ok(None);
+        }
+        let Some(category_id) = requested else {
+            return Ok(None);
+        };
+        if self.is_savings_goal_category(&category_id)? {
+            Ok(Some(category_id))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn is_savings_goal_category(&self, category_id: &str) -> Result<bool, DbError> {
+        let category = self.category(category_id)?;
+        if category.kind != "expense" {
+            return Ok(false);
+        }
+        let Some(parent_id) = category.budget_category_id else {
+            return Ok(false);
+        };
+        let role: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT role FROM allocation_rules WHERE category_id = ?1",
+                [parent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(role.as_deref() == Some("savings"))
     }
 
     fn resolve_loan_category(
@@ -1323,8 +1414,8 @@ impl Db {
         kind: TxKind,
         source_id: &str,
         dest: Option<&Account>,
-        category_id: Option<&str>,
-        dest_allowed: bool,
+        _category_id: Option<&str>,
+        _dest_allowed: bool,
     ) -> Result<Option<String>, DbError> {
         match kind {
             TxKind::Transfer | TxKind::DebtPayment => {
@@ -1338,33 +1429,7 @@ impl Db {
                 }
                 Ok(Some(dest.id.clone()))
             }
-            TxKind::Expense => {
-                let Some(dest) = dest else {
-                    return Ok(None);
-                };
-                if !dest_allowed {
-                    return Err(DbError::Message("a split cannot pay a loan".into()));
-                }
-                if dest.id == source_id {
-                    return Err(DbError::Message(
-                        "the source and destination must be different accounts".into(),
-                    ));
-                }
-                if dest.kind != AccountKind::Loan.as_str() {
-                    return Err(DbError::Message(
-                        "an expense can only pay a loan account".into(),
-                    ));
-                }
-                match dest.category_id.as_deref() {
-                    Some(linked) if Some(linked) == category_id => Ok(Some(dest.id.clone())),
-                    Some(_) => Err(DbError::Message(
-                        "that loan is not linked to this category".into(),
-                    )),
-                    None => Err(DbError::Message(
-                        "link the loan to a category first".into(),
-                    )),
-                }
-            }
+            TxKind::Expense => Ok(None),
             _ => Ok(None),
         }
     }
@@ -1372,7 +1437,7 @@ impl Db {
     pub fn delete_account(&self, account_id: &str) -> Result<Option<Account>, DbError> {
         let _ = self.account(account_id)?;
         if self.account_in_use(account_id)? {
-            return Ok(Some(self.update_account(account_id, None, None, None, Some(true), None, None)?));
+            return Ok(Some(self.update_account(account_id, None, None, None, Some(true), None, None, None)?));
         }
         self.conn.execute(
             "UPDATE import_matches SET counterparty_account_id = NULL WHERE counterparty_account_id = ?1",
@@ -1406,7 +1471,7 @@ impl Db {
     pub fn account(&self, account_id: &str) -> Result<Account, DbError> {
         self.conn
             .query_row(
-                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id FROM accounts WHERE id = ?1",
+                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id, crypto_amount FROM accounts WHERE id = ?1",
                 [account_id],
                 map_account,
             )
@@ -1418,7 +1483,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id FROM accounts WHERE external_id = ?1",
+                "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id, crypto_amount FROM accounts WHERE external_id = ?1",
                 [external_id],
                 map_account,
             )
@@ -1427,7 +1492,7 @@ impl Db {
 
     pub fn account_by_name(&self, name: &str) -> Result<Option<Account>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id
+            "SELECT id, name, kind, opening_balance_cents, external_id, credit_limit_cents, closed, category_id, crypto_amount
              FROM accounts WHERE name = ?1 COLLATE NOCASE",
         )?;
         let rows = stmt
@@ -1741,9 +1806,12 @@ impl Db {
         parse_iso_date(&new.posted_on)?;
         let kind = TxKind::parse(&new.kind)?;
         let source = self.account(&new.account_id)?;
-        let dest = match &new.counterparty_account_id {
-            Some(account_id) => Some(self.account(account_id)?),
-            None => None,
+        let dest = match kind {
+            TxKind::Expense => None,
+            _ => match &new.counterparty_account_id {
+                Some(account_id) => Some(self.account(account_id)?),
+                None => None,
+            },
         };
         if dest.as_ref().map(|item| &item.id) == Some(&source.id) {
             return Err(DbError::Message(
@@ -1773,6 +1841,7 @@ impl Db {
         })?;
         let mut category_id = match kind {
             TxKind::Expense => category.map(|item| item.id),
+            TxKind::Transfer => self.transfer_category_id(dest.as_ref(), new.category_id.clone())?,
             _ => None,
         };
         let splits = self.validated_splits(kind, new.amount_cents, &new.splits)?;
@@ -1849,15 +1918,20 @@ impl Db {
             Some(value) => value,
             None => current.counterparty_account_id.clone(),
         };
-        let dest = match &requested_dest {
-            Some(account_id) => Some(self.account(account_id)?),
-            None => None,
+        let dest = match kind {
+            TxKind::Expense => None,
+            _ => match &requested_dest {
+                Some(account_id) => Some(self.account(account_id)?),
+                None => None,
+            },
+        };
+        let requested_category = match category_id {
+            Some(value) => value,
+            None => current.category_id.clone(),
         };
         let category_id = match kind {
-            TxKind::Expense if current.splits.is_empty() => match category_id {
-                Some(value) => value,
-                None => current.category_id,
-            },
+            TxKind::Expense if current.splits.is_empty() => requested_category,
+            TxKind::Transfer => self.transfer_category_id(dest.as_ref(), requested_category)?,
             _ => None,
         };
         let category = match &category_id {
@@ -2434,6 +2508,7 @@ impl Db {
             external_id: None,
             credit_limit_cents,
             category_id: None,
+            crypto_amount: None,
         })
     }
 
@@ -2770,7 +2845,7 @@ impl Db {
             );
         }
         let category_id = match rule.kind {
-            TxKind::Expense => rule.category_id.or_else(|| row.category_id.clone()),
+            TxKind::Expense | TxKind::Transfer => rule.category_id.or_else(|| row.category_id.clone()),
             _ => None,
         };
         let counterparty_account_id = match rule.kind {
@@ -2834,7 +2909,7 @@ impl Db {
         let kind = TxKind::parse(&transaction.kind)?;
         let payee_id = self.ensure_payee(&transaction.payee)?;
         let category_id = match kind {
-            TxKind::Expense => transaction.category_id.clone(),
+            TxKind::Expense | TxKind::Transfer => transaction.category_id.clone(),
             _ => None,
         };
         let dest_id = match kind {
@@ -2965,6 +3040,7 @@ impl Db {
         };
         let stored_category = match kind {
             TxKind::Expense => category_id,
+            TxKind::Transfer => self.transfer_category_id(dest.as_ref(), category_id)?,
             _ => None,
         };
         let category = match &stored_category {
@@ -3394,9 +3470,9 @@ impl Db {
                 let kind = AccountKind::parse(&account.kind)?;
                 match role {
                     PlanRole::Savings => {
-                        if kind != AccountKind::Savings {
+                        if !kind.is_savings_like() {
                             return Err(DbError::Message(
-                                "a savings rule can mark only savings accounts".into(),
+                                "a savings rule can mark only savings or crypto accounts".into(),
                             ));
                         }
                     }
@@ -3444,6 +3520,12 @@ impl Db {
             } else {
                 Vec::new()
             };
+            let hybrid = is_hybrid_envelope(settings.budget_type.as_deref());
+            let carryovers = if hybrid {
+                self.hybrid_carryovers(period, &allocations, settings)?
+            } else {
+                Vec::new()
+            };
             let mut rules = Vec::new();
             for (index, rule) in allocations.iter().enumerate() {
                 let percentage = rule.percent_bps.is_some();
@@ -3461,10 +3543,11 @@ impl Db {
                     PlanRole::DebtPaydown => self.marked_actual(&rule.id, "debt_payment", start, end)?,
                 };
                 let marked_accounts = match role {
-                    PlanRole::Savings => self.has_account_kind("savings")?,
+                    PlanRole::Savings => self.has_savings_destination()?,
                     PlanRole::DebtPaydown => !rule.account_ids.is_empty(),
                     PlanRole::Spending => false,
                 };
+                let carryover_cents = hybrid.then(|| carryovers.get(index).copied().unwrap_or(0));
                 let evaluation = evaluate_rule(
                     role,
                     planned,
@@ -3473,13 +3556,12 @@ impl Db {
                     income_cents,
                     percentage,
                 );
-                let (assigned_cents, unallocated_cents) =
-                    if is_hybrid_envelope(settings.budget_type.as_deref()) {
-                        let assigned = self.nested_assigned(&rule.category_id, period)?;
-                        (Some(assigned), Some(planned - assigned))
-                    } else {
-                        (None, None)
-                    };
+                let (assigned_cents, unallocated_cents) = if hybrid {
+                    let assigned = self.nested_assigned(&rule.category_id, period)?;
+                    (Some(assigned), Some(planned - assigned))
+                } else {
+                    (None, None)
+                };
                 rules.push(SummaryRule {
                     category_id: rule.category_id.clone(),
                     name: rule.name.clone(),
@@ -3491,6 +3573,7 @@ impl Db {
                     difference_cents: evaluation.difference_cents,
                     assigned_cents,
                     unallocated_cents,
+                    carryover_cents,
                 });
             }
             return Ok(rules);
@@ -3521,6 +3604,7 @@ impl Db {
                     difference_cents: evaluation.difference_cents,
                     assigned_cents: None,
                     unallocated_cents: None,
+                    carryover_cents: None,
                 });
             }
             return Ok(rules);
@@ -3528,10 +3612,10 @@ impl Db {
         Ok(Vec::new())
     }
 
-    fn has_account_kind(&self, kind: &str) -> Result<bool, DbError> {
+    fn has_savings_destination(&self) -> Result<bool, DbError> {
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM accounts WHERE kind = ?1",
-            [kind],
+            "SELECT COUNT(*) FROM accounts WHERE kind IN ('savings', 'crypto')",
+            [],
             |row| row.get(0),
         )?;
         Ok(count > 0)
@@ -3543,7 +3627,7 @@ impl Db {
                 "SELECT COALESCE(SUM(t.amount_cents), 0)
                  FROM transactions t
                  JOIN accounts a ON a.id = t.counterparty_account_id
-                 WHERE t.kind = 'transfer' AND a.kind = 'savings'
+                 WHERE t.kind = 'transfer' AND a.kind IN ('savings', 'crypto')
                    AND t.posted_on >= ?1 AND t.posted_on < ?2",
                 params![start, end],
                 |row| row.get(0),
@@ -3663,6 +3747,58 @@ impl Db {
         })
     }
 
+    fn hybrid_carryovers(
+        &self,
+        period: &str,
+        allocations: &[AllocationRule],
+        settings: &Settings,
+    ) -> Result<Vec<i64>, DbError> {
+        let mut leftover = vec![0i64; allocations.len()];
+        let Some(earliest) = self.earliest_month()? else {
+            return Ok(leftover);
+        };
+        if earliest.as_str() >= period {
+            return Ok(leftover);
+        }
+        let percent = is_percent_plan(settings.budget_type.as_deref());
+        let bps: Vec<i64> = allocations
+            .iter()
+            .map(|rule| rule.percent_bps.unwrap_or(0))
+            .collect();
+        for month in months_inclusive(&earliest, period)? {
+            if month == period {
+                break;
+            }
+            let (start, end) = period_bounds(&month)?;
+            let income = self.sum_kind("income", &start, &end)?;
+            let shares = if percent {
+                allocate_percentages(income, &bps)
+            } else {
+                Vec::new()
+            };
+            for (index, rule) in allocations.iter().enumerate() {
+                let planned = if percent {
+                    shares.get(index).copied().unwrap_or(0)
+                } else if let Some(rule_bps) = rule.percent_bps {
+                    nearest_percent(income, rule_bps)
+                } else {
+                    rule.amount_cents.unwrap_or(0)
+                };
+                let role = PlanRole::parse(&rule.role)?;
+                let actual = match role {
+                    PlanRole::Spending => self.rolled_actual(&rule.category_id, "expense", &start, &end)?,
+                    PlanRole::Savings => self.savings_transfer_actual(&start, &end)?,
+                    PlanRole::DebtPaydown => self.marked_actual(&rule.id, "debt_payment", &start, &end)?,
+                };
+                        leftover[index] = leftover[index]
+                    .saturating_add(planned)
+                    .saturating_sub(actual)
+                    .max(0);
+            }
+        }
+        Ok(leftover)
+    }
+
     fn nested_assigned(&self, parent_id: &str, period: &str) -> Result<i64, DbError> {
         let mut assigned = 0;
         for category in self.list_categories()? {
@@ -3687,7 +3823,12 @@ impl Db {
             }
             let this_month_cents = self.planned_cents(&category.id, period)?;
             let last_month_cents = self.carried_in(&category, period)?;
-            let actual_cents = self.category_actual(&category.id, "expense", &start, &end)?;
+            let actual_kind = if self.is_savings_goal_category(&category.id)? {
+                "transfer"
+            } else {
+                "expense"
+            };
+            let actual_cents = self.category_actual(&category.id, actual_kind, &start, &end)?;
             lines.push(EnvelopeLine {
                 category_id: category.id,
                 name: category.name,
@@ -3860,6 +4001,21 @@ fn uses_envelope_carry(budget_type: Option<&str>) -> bool {
     )
 }
 
+fn resolve_crypto_amount(
+    kind: AccountKind,
+    requested: Option<Option<String>>,
+    current: Option<String>,
+) -> Result<Option<String>, DbError> {
+    if kind != AccountKind::Crypto {
+        return Ok(None);
+    }
+    let raw = match requested {
+        Some(Some(value)) => value,
+        Some(None) | None => current.unwrap_or_else(|| "0".into()),
+    };
+    parse_crypto_amount(&raw).map(Some).map_err(|err| DbError::Message(err.to_string()))
+}
+
 fn validate_credit_limit(kind: AccountKind, limit: Option<i64>) -> Result<Option<i64>, DbError> {
     let Some(limit) = limit else {
         return Ok(None);
@@ -3887,6 +4043,7 @@ fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         credit_limit_cents: row.get(5)?,
         closed: row.get::<_, i64>(6)? == 1,
         category_id: row.get(7)?,
+        crypto_amount: row.get(8)?,
     })
 }
 
@@ -3987,6 +4144,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let groceries = db
@@ -4030,6 +4188,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let savings = db
@@ -4040,6 +4199,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let groceries = db
@@ -4101,6 +4261,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let tx = db
@@ -4135,6 +4296,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let dining = db
@@ -4192,6 +4354,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let investing = db
@@ -4280,6 +4443,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.apply_import(&[ImportRow {
@@ -4309,6 +4473,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let dining = db
@@ -4386,6 +4551,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let card = db
@@ -4396,6 +4562,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let first = db
@@ -4460,6 +4627,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.create_transaction(NewTransaction {
@@ -4477,7 +4645,7 @@ mod tests {
         })
         .unwrap();
         let updated = db
-            .update_account(&account.id, None, None, None, None, Some("credit".into()), None)
+            .update_account(&account.id, None, None, None, None, Some("credit".into()), None, None)
             .unwrap();
         assert_eq!(updated.kind, "credit");
         assert_eq!(db.balances().unwrap()[0].1, 1200);
@@ -4494,6 +4662,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.create_transaction(NewTransaction {
@@ -4511,7 +4680,7 @@ mod tests {
         })
         .unwrap();
         let err = db
-            .update_account(&account.id, None, None, None, None, Some("credit".into()), None)
+            .update_account(&account.id, None, None, None, None, Some("credit".into()), None, None)
             .unwrap_err();
         assert!(err.to_string().contains("income"));
     }
@@ -4527,6 +4696,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let groceries = db
@@ -4580,6 +4750,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let row = ImportRow {
@@ -4610,6 +4781,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -4669,6 +4841,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let card = db
@@ -4679,6 +4852,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -4775,6 +4949,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let checking = db
@@ -4785,6 +4960,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.create_transaction(NewTransaction {
@@ -4832,6 +5008,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -4944,7 +5121,7 @@ mod tests {
         db.set_budget("2026-04", &[(groceries_id.clone(), 10_000)])
             .unwrap();
         db.create_transaction(NewTransaction {
-            account_id: checking_id,
+            account_id: checking_id.clone(),
             posted_on: "2026-04-10".into(),
             payee: "Market".into(),
             amount_cents: 2_000,
@@ -4967,6 +5144,30 @@ mod tests {
             .find(|line| line.category_id == groceries_id)
             .unwrap();
         assert_eq!(envelope.last_month_cents, 8_000);
+        let may_needs = may.rules.iter().find(|rule| rule.name == "Needs").unwrap();
+        assert_eq!(may_needs.carryover_cents, Some(198_000));
+        db.create_transaction(NewTransaction {
+            account_id: checking_id.clone(),
+            posted_on: "2026-05-02".into(),
+            payee: "Paycheck".into(),
+            amount_cents: 400_000,
+            kind: "income".into(),
+            category_id: None,
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: None,
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        let june_needs = db
+            .summary("2026-06")
+            .unwrap()
+            .rules
+            .into_iter()
+            .find(|rule| rule.name == "Needs")
+            .unwrap();
+        assert_eq!(june_needs.carryover_cents, Some(398_000));
         db.update_category(
             &groceries_id,
             &CategoryUpdate {
@@ -4987,6 +5188,33 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_overspend_does_not_carry_negative() {
+        let (db, groceries_id, checking_id) = hybrid_file();
+        db.create_transaction(NewTransaction {
+            account_id: checking_id,
+            posted_on: "2026-04-10".into(),
+            payee: "Market".into(),
+            amount_cents: 300_000,
+            kind: "expense".into(),
+            category_id: Some(groceries_id),
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: None,
+            require_category: true,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        let may_needs = db
+            .summary("2026-05")
+            .unwrap()
+            .rules
+            .into_iter()
+            .find(|rule| rule.name == "Needs")
+            .unwrap();
+        assert_eq!(may_needs.carryover_cents, Some(0));
+    }
+
+    #[test]
     fn savings_rule_counts_transfers_into_every_savings_account() {
         let db = temp_db();
         let checking = db
@@ -4997,6 +5225,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let emergency = db
@@ -5007,6 +5236,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let vacation = db
@@ -5017,6 +5247,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.update_settings(&SettingsUpdate {
@@ -5090,6 +5321,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.create_transaction(NewTransaction {
@@ -5124,6 +5356,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let savings = db
@@ -5134,6 +5367,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         db.create_recurring(NewRecurring {
@@ -5221,6 +5455,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let rule = db
@@ -5330,6 +5565,7 @@ mod tests {
             external_id: None,
             credit_limit_cents: None,
             category_id: None,
+            crypto_amount: None,
         })
         .unwrap();
         db.backup_now().unwrap();
@@ -5348,6 +5584,7 @@ mod tests {
             external_id: None,
             credit_limit_cents: None,
             category_id: None,
+            crypto_amount: None,
         })
         .unwrap();
         db.backup_now().unwrap();
@@ -5359,6 +5596,7 @@ mod tests {
             external_id: None,
             credit_limit_cents: None,
             category_id: None,
+            crypto_amount: None,
         })
         .unwrap();
         assert_eq!(db.list_accounts().unwrap().len(), 2);
@@ -5374,7 +5612,7 @@ mod tests {
     }
 
     #[test]
-    fn loan_payment_expense_counts_in_category_and_reduces_the_loan() {
+    fn loan_payment_expense_counts_in_category_not_the_loan() {
         let db = temp_db();
         let checking = db
             .create_account(NewAccount {
@@ -5384,6 +5622,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let needs = db
@@ -5417,6 +5656,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: Some(mortgage.id.clone()),
+                crypto_amount: None,
             })
             .unwrap();
         db.set_budget("2026-12", &[(mortgage.id.clone(), 200_000)])
@@ -5453,7 +5693,7 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(checking_balance, 50_000);
-        assert_eq!(loan_balance, 350_000);
+        assert_eq!(loan_balance, 500_000);
     }
 
     #[test]
@@ -5467,6 +5707,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let groceries = db
@@ -5511,6 +5752,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let card = db
@@ -5521,6 +5763,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let groceries = db
@@ -5529,7 +5772,7 @@ mod tests {
                 kind: "expense".into(),
             })
             .unwrap();
-        let err = db
+        let tx = db
             .create_transaction(NewTransaction {
                 account_id: checking.id,
                 posted_on: "2026-12-08".into(),
@@ -5537,14 +5780,22 @@ mod tests {
                 amount_cents: 2_000,
                 kind: "expense".into(),
                 category_id: Some(groceries.id),
-                counterparty_account_id: Some(card.id),
+                counterparty_account_id: Some(card.id.clone()),
                 note: String::new(),
                 external_id: None,
                 require_category: true,
                 splits: Vec::new(),
             })
-            .unwrap_err();
-        assert!(err.to_string().contains("loan"));
+            .unwrap();
+        assert!(tx.counterparty_account_id.is_none());
+        let card_balance = db
+            .balances()
+            .unwrap()
+            .into_iter()
+            .find(|(account, _)| account.id == card.id)
+            .unwrap()
+            .1;
+        assert_eq!(card_balance, 0);
     }
 
     #[test]
@@ -5564,6 +5815,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: Some(groceries.id.clone()),
+                crypto_amount: None,
             })
             .unwrap_err();
         assert!(err.to_string().contains("loan"));
@@ -5575,6 +5827,7 @@ mod tests {
                 external_id: None,
                 credit_limit_cents: None,
                 category_id: None,
+                crypto_amount: None,
             })
             .unwrap();
         let err = db
@@ -5586,8 +5839,167 @@ mod tests {
                 None,
                 None,
                 Some(Some(groceries.id)),
+                None,
             )
             .unwrap_err();
         assert!(err.to_string().contains("loan"));
+    }
+
+    #[test]
+    fn crypto_account_holds_amount_and_counts_as_savings() {
+        let db = temp_db();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 1_000_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+                crypto_amount: None,
+            })
+            .unwrap();
+        let bitcoin = db
+            .create_account(NewAccount {
+                name: "Bitcoin".into(),
+                kind: "crypto".into(),
+                opening_balance_cents: 1_000_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+                crypto_amount: Some("0.2".into()),
+            })
+            .unwrap();
+        assert_eq!(bitcoin.crypto_amount.as_deref(), Some("0.2"));
+        assert!(db.has_savings_destination().unwrap());
+        db.create_transaction(NewTransaction {
+            account_id: checking.id,
+            posted_on: "2026-12-08".into(),
+            payee: "Buy Bitcoin".into(),
+            amount_cents: 1_000_000,
+            kind: "transfer".into(),
+            category_id: None,
+            counterparty_account_id: Some(bitcoin.id.clone()),
+            note: String::new(),
+            external_id: None,
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(db.savings_transfer_actual("2026-12-01", "2027-01-01").unwrap(), 1_000_000);
+        let balances = db.balances().unwrap();
+        let crypto_balance = balances
+            .iter()
+            .find(|(account, _)| account.id == bitcoin.id)
+            .unwrap();
+        assert_eq!(crypto_balance.1, 2_000_000);
+        assert_eq!(crypto_balance.0.crypto_amount.as_deref(), Some("0.2"));
+    }
+
+    #[test]
+    fn changing_a_debt_balance_is_not_blocked_by_a_negative_opening() {
+        let db = temp_db();
+        let card = db
+            .create_account(NewAccount {
+                name: "Visa".into(),
+                kind: "credit".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+                crypto_amount: None,
+            })
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: card.id.clone(),
+            posted_on: "2026-12-08".into(),
+            payee: "Store".into(),
+            amount_cents: 5_000,
+            kind: "expense".into(),
+            category_id: None,
+            counterparty_account_id: None,
+            note: String::new(),
+            external_id: None,
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(db.balances().unwrap()[0].1, 5_000);
+        db.update_account(
+            &card.id,
+            None,
+            Some(-4_000),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.balances().unwrap()[0].1, 1_000);
+    }
+
+    #[test]
+    fn savings_subcategory_counts_tagged_transfers() {
+        let db = temp_db();
+        db.update_settings(&SettingsUpdate {
+            budget_type: Some("fifty_thirty_twenty_envelope".into()),
+            ..SettingsUpdate::default()
+        })
+        .unwrap();
+        let savings = db.category_by_name("Savings").unwrap().unwrap();
+        let bitcoin = db
+            .ensure_nested_expense("bitcoin", &savings.id)
+            .unwrap();
+        db.set_budget("2026-12", &[(bitcoin.clone(), 50_000)]).unwrap();
+        let checking = db
+            .create_account(NewAccount {
+                name: "Checking".into(),
+                kind: "checking".into(),
+                opening_balance_cents: 200_000,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+                crypto_amount: None,
+            })
+            .unwrap();
+        let crypto = db
+            .create_account(NewAccount {
+                name: "Bitcoin".into(),
+                kind: "crypto".into(),
+                opening_balance_cents: 0,
+                external_id: None,
+                credit_limit_cents: None,
+                category_id: None,
+                crypto_amount: Some("0.2".into()),
+            })
+            .unwrap();
+        db.create_transaction(NewTransaction {
+            account_id: checking.id,
+            posted_on: "2026-12-08".into(),
+            payee: "Buy Bitcoin".into(),
+            amount_cents: 10_000,
+            kind: "transfer".into(),
+            category_id: Some(bitcoin.clone()),
+            counterparty_account_id: Some(crypto.id),
+            note: String::new(),
+            external_id: None,
+            require_category: false,
+            splits: Vec::new(),
+        })
+        .unwrap();
+        let summary = db.summary("2026-12").unwrap();
+        let savings_rule = summary
+            .rules
+            .iter()
+            .find(|rule| rule.name == "Savings")
+            .unwrap();
+        assert_eq!(savings_rule.actual_cents, 10_000);
+        let envelope = summary
+            .envelopes
+            .iter()
+            .find(|line| line.category_id == bitcoin)
+            .unwrap();
+        assert_eq!(envelope.actual_cents, 10_000);
     }
 }

@@ -435,6 +435,7 @@ fn ensure_account(
         external_id: Some(external_id.to_string()),
         credit_limit_cents: None,
         category_id: None,
+        crypto_amount: None,
     })
 }
 

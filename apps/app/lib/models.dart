@@ -8,6 +8,7 @@ class Account {
     this.creditLimitCents,
     this.closed = false,
     this.categoryId,
+    this.cryptoAmount,
   });
 
   final String id;
@@ -18,6 +19,7 @@ class Account {
   final int? creditLimitCents;
   final bool closed;
   final String? categoryId;
+  final String? cryptoAmount;
 
   factory Account.fromJson(Map<String, dynamic> json) {
     return Account(
@@ -29,12 +31,15 @@ class Account {
       creditLimitCents: jsonInt(json['credit_limit_cents']),
       closed: json['closed'] as bool? ?? false,
       categoryId: json['category_id'] as String?,
+      cryptoAmount: json['crypto_amount'] as String?,
     );
   }
 
   bool get isDebt => kind == 'credit' || kind == 'loan';
 
-  bool get isFunding => kind == 'checking' || kind == 'savings' || kind == 'cash';
+  bool get isFunding => kind == 'checking' || kind == 'savings' || kind == 'cash' || kind == 'crypto';
+
+  bool get isSavingsLike => kind == 'savings' || kind == 'crypto';
 
   bool get acceptsIncome => kind == 'checking' || kind == 'cash';
 }
@@ -448,6 +453,7 @@ class SummaryRule {
     required this.differenceCents,
     this.assignedCents,
     this.unallocatedCents,
+    this.carryoverCents,
   });
 
   final String categoryId;
@@ -460,6 +466,7 @@ class SummaryRule {
   final int differenceCents;
   final int? assignedCents;
   final int? unallocatedCents;
+  final int? carryoverCents;
 
   factory SummaryRule.fromJson(Map<String, dynamic> json) {
     return SummaryRule(
@@ -473,6 +480,7 @@ class SummaryRule {
       differenceCents: jsonInt(json['difference_cents']) ?? 0,
       assignedCents: jsonInt(json['assigned_cents']),
       unallocatedCents: jsonInt(json['unallocated_cents']),
+      carryoverCents: jsonInt(json['carryover_cents']),
     );
   }
 }
@@ -556,30 +564,6 @@ class AssignmentCheck {
       incomeCents: jsonInt(json['income_cents']) ?? 0,
       met: json['met'] as bool? ?? false,
       differenceCents: jsonInt(json['difference_cents']) ?? 0,
-    );
-  }
-}
-
-class ChatLine {
-  ChatLine({required this.role, required this.body, this.proposal});
-
-  final String role;
-  final String body;
-  final Map<String, dynamic>? proposal;
-}
-
-class BudgetProposal {
-  BudgetProposal({required this.period, required this.lines});
-
-  final String period;
-  final List<Map<String, dynamic>> lines;
-
-  factory BudgetProposal.fromJson(Map<String, dynamic> json) {
-    return BudgetProposal(
-      period: json['period'] as String? ?? '',
-      lines: (json['lines'] as List<dynamic>? ?? [])
-          .map((item) => Map<String, dynamic>.from(item as Map))
-          .toList(),
     );
   }
 }

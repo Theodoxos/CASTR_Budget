@@ -40,16 +40,14 @@ class _BudgetAppState extends State<BudgetApp> {
       ActivityScreen(store: store),
       AccountsScreen(store: store),
       BanksScreen(store: store),
-      ChatScreen(store: store),
     ];
-    const labels = ['Dashboard', 'Budget', 'Activity', 'Accounts', 'Banks', 'Assistant'];
+    const labels = ['Dashboard', 'Budget', 'Activity', 'Accounts', 'Banks'];
     const icons = [
       Icons.dashboard_outlined,
       Icons.calendar_month,
       Icons.receipt_long,
       Icons.account_balance_wallet,
       Icons.account_balance,
-      Icons.chat_bubble_outline,
     ];
     return MaterialApp(
       title: 'Budget',

@@ -14,6 +14,7 @@ pub enum AccountKind {
     Cash,
     Credit,
     Loan,
+    Crypto,
 }
 
 impl AccountKind {
@@ -24,6 +25,7 @@ impl AccountKind {
             "cash" => Ok(Self::Cash),
             "credit" => Ok(Self::Credit),
             "loan" => Ok(Self::Loan),
+            "crypto" => Ok(Self::Crypto),
             other => Err(CoreError::Message(format!("unknown account kind {other}"))),
         }
     }
@@ -35,6 +37,7 @@ impl AccountKind {
             Self::Cash => "cash",
             Self::Credit => "credit",
             Self::Loan => "loan",
+            Self::Crypto => "crypto",
         }
     }
 
@@ -42,9 +45,13 @@ impl AccountKind {
         matches!(self, Self::Credit | Self::Loan)
     }
 
-    /// Checking, savings, or cash — the funding side of a debt payment.
+    pub fn is_savings_like(self) -> bool {
+        matches!(self, Self::Savings | Self::Crypto)
+    }
+
+    /// Checking, savings, cash, or crypto — the funding side of a debt payment.
     pub fn is_funding_account(self) -> bool {
-        matches!(self, Self::Checking | Self::Savings | Self::Cash)
+        matches!(self, Self::Checking | Self::Savings | Self::Cash | Self::Crypto)
     }
 
     /// Credit card or loan — the debt side of a debt payment.
@@ -55,6 +62,45 @@ impl AccountKind {
     pub fn accepts_income(self) -> bool {
         matches!(self, Self::Checking | Self::Cash)
     }
+}
+
+/// Coin quantity for a crypto account. At most 18 decimal places, not negative.
+pub fn parse_crypto_amount(value: &str) -> Result<String, CoreError> {
+    let text = value.trim().replace(',', "");
+    if text.is_empty() {
+        return Err(CoreError::Message("enter how much crypto you hold".into()));
+    }
+    if text.starts_with('-') {
+        return Err(CoreError::Message("crypto amount cannot be negative".into()));
+    }
+    let digits = text.strip_prefix('+').unwrap_or(&text);
+    let parts: Vec<&str> = digits.split('.').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(CoreError::Message("crypto amount must be a number".into()));
+    }
+    let whole_raw = parts[0];
+    if !whole_raw.is_empty() && !whole_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::Message("crypto amount must be a number".into()));
+    }
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 18 || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CoreError::Message(
+                "crypto amount can have at most 18 decimal places".into(),
+            ));
+        }
+    } else if whole_raw.is_empty() {
+        return Err(CoreError::Message("crypto amount must be a number".into()));
+    }
+    let whole = if whole_raw.is_empty() || whole_raw.chars().all(|ch| ch == '0') {
+        "0"
+    } else {
+        whole_raw.trim_start_matches('0')
+    };
+    Ok(if parts.len() == 2 {
+        format!("{whole}.{}", parts[1])
+    } else {
+        whole.to_string()
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,13 +416,7 @@ pub fn signed_effect(viewer_id: &str, viewer_kind: AccountKind, tx: &TxEffect) -
                 -tx.amount_cents
             }
         }
-        TxKind::Expense if is_dest => {
-            if debt {
-                -tx.amount_cents
-            } else {
-                0
-            }
-        }
+        TxKind::Expense if is_dest => 0,
         TxKind::Transfer if is_source => {
             if debt {
                 tx.amount_cents
@@ -435,27 +475,10 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
                     "an expense cannot use an income category".into(),
                 ));
             }
-            if draft.source_kind.is_debt() && draft.dest_kind.is_some() {
+            if draft.dest_kind.is_some() {
                 return Err(CoreError::Message(
                     "an expense is recorded on one account".into(),
                 ));
-            }
-            if let Some(dest) = draft.dest_kind {
-                if dest != AccountKind::Loan {
-                    return Err(CoreError::Message(
-                        "an expense can only pay a loan account".into(),
-                    ));
-                }
-                if !draft.source_kind.is_funding_account() {
-                    return Err(CoreError::Message(
-                        "the funding account must be checking, savings, or cash".into(),
-                    ));
-                }
-                if draft.category_kind != Some(CategoryKind::Expense) {
-                    return Err(CoreError::Message(
-                        "a loan payment needs an expense category".into(),
-                    ));
-                }
             }
         }
         TxKind::Income => {
@@ -483,8 +506,20 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
                         .into(),
                 ));
             }
-            if draft.category_kind.is_some() {
-                return Err(CoreError::Message("a transfer has no category".into()));
+            match draft.category_kind {
+                None => {}
+                Some(CategoryKind::Expense) => {
+                    if !dest.is_savings_like() {
+                        return Err(CoreError::Message(
+                            "a savings category is only for transfers into savings or crypto".into(),
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return Err(CoreError::Message(
+                        "a transfer can only use a savings category".into(),
+                    ));
+                }
             }
         }
         TxKind::DebtPayment => {
@@ -826,6 +861,17 @@ pub fn next_month(period: &str) -> Result<String, CoreError> {
     }
 }
 
+pub fn previous_month(period: &str) -> Result<String, CoreError> {
+    parse_period(period)?;
+    let year: i32 = period[..4].parse().map_err(|_| CoreError::Message("invalid period".into()))?;
+    let month_num: u8 = period[5..7].parse().map_err(|_| CoreError::Message("invalid period".into()))?;
+    if month_num == 1 {
+        Ok(format!("{:04}-12", year - 1))
+    } else {
+        Ok(format!("{:04}-{:02}", year, month_num - 1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn expense_to_a_loan_pays_the_loan_down() {
+    fn expense_does_not_change_the_loan_balance() {
         let payment = tx(TxKind::Expense, "chk", Some("loan"), 2000);
         assert_eq!(
             account_balance(10000, "chk", AccountKind::Checking, &[payment.clone()]),
@@ -893,7 +939,7 @@ mod tests {
         );
         assert_eq!(
             account_balance(50000, "loan", AccountKind::Loan, &[payment]),
-            48000
+            50000
         );
     }
 
@@ -967,29 +1013,37 @@ mod tests {
     }
 
     #[test]
-    fn expense_can_pay_a_loan_but_not_a_credit_card() {
-        let loan = TxDraft {
+    fn expense_has_no_destination() {
+        let expense = TxDraft {
             kind: TxKind::Expense,
             amount_cents: 100,
             source_kind: AccountKind::Checking,
-            dest_kind: Some(AccountKind::Loan),
+            dest_kind: None,
             category_kind: Some(CategoryKind::Expense),
             require_category: true,
         };
-        assert!(validate_transaction(&loan).is_ok());
+        assert!(validate_transaction(&expense).is_ok());
         assert!(validate_transaction(&TxDraft {
-            dest_kind: Some(AccountKind::Credit),
-            ..loan.clone()
+            dest_kind: Some(AccountKind::Loan),
+            ..expense
         })
         .is_err());
+    }
+
+    #[test]
+    fn transfer_into_savings_may_use_a_savings_category() {
+        let transfer = TxDraft {
+            kind: TxKind::Transfer,
+            amount_cents: 100,
+            source_kind: AccountKind::Checking,
+            dest_kind: Some(AccountKind::Crypto),
+            category_kind: Some(CategoryKind::Expense),
+            require_category: false,
+        };
+        assert!(validate_transaction(&transfer).is_ok());
         assert!(validate_transaction(&TxDraft {
-            dest_kind: Some(AccountKind::Savings),
-            ..loan.clone()
-        })
-        .is_err());
-        assert!(validate_transaction(&TxDraft {
-            category_kind: None,
-            ..loan
+            dest_kind: Some(AccountKind::Checking),
+            ..transfer
         })
         .is_err());
     }
@@ -1043,6 +1097,16 @@ mod tests {
     #[test]
     fn unix_epoch_date() {
         assert_eq!(unix_to_date(1704067200).unwrap(), "2024-01-01");
+    }
+
+    #[test]
+    fn parse_crypto_amount_keeps_fraction() {
+        assert_eq!(parse_crypto_amount("0.2").unwrap(), "0.2");
+        assert_eq!(parse_crypto_amount(".23").unwrap(), "0.23");
+        assert_eq!(parse_crypto_amount("10").unwrap(), "10");
+        assert!(parse_crypto_amount("-1").is_err());
+        assert!(parse_crypto_amount("").is_err());
+        assert!(parse_crypto_amount(".").is_err());
     }
 
     #[test]

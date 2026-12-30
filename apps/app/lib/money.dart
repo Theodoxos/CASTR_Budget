@@ -9,6 +9,11 @@ String formatCents(int cents) {
   return negative ? '-$body' : body;
 }
 
+String formatDollars(int cents) {
+  final amount = formatCents(cents.abs());
+  return cents < 0 ? '-\$$amount' : '\$$amount';
+}
+
 int? parseDollars(String value) {
   final text = value.trim().replaceAll(',', '');
   if (text.isEmpty) {
@@ -23,17 +28,18 @@ int? parseDollars(String value) {
     digits = digits.substring(1);
   }
   final parts = digits.split('.');
-  if (parts.length > 2 || parts.first.isEmpty) {
+  if (parts.length > 2) {
     return null;
   }
-  if (!RegExp(r'^\d+$').hasMatch(parts.first)) {
+  final whole = parts.first.isEmpty ? '0' : parts.first;
+  if (!RegExp(r'^\d+$').hasMatch(whole)) {
     return null;
   }
   if (parts.length == 2 && (parts[1].isEmpty || parts[1].length > 2 || !RegExp(r'^\d+$').hasMatch(parts[1]))) {
     return null;
   }
   final fraction = (parts.length == 2 ? parts[1] : '').padRight(2, '0');
-  final cents = int.tryParse('${parts.first}$fraction');
+  final cents = int.tryParse('$whole$fraction');
   if (cents == null || cents > 9007199254740991) {
     return null;
   }
@@ -125,6 +131,34 @@ int? parseMoneyField(String value, {bool emptyIsZero = false}) {
     return emptyIsZero ? 0 : null;
   }
   return parseDollars(text);
+}
+
+/// Coin quantity. At most 18 decimal places, not negative.
+String? parseCryptoAmount(String value) {
+  final text = value.trim().replaceAll(',', '');
+  if (text.isEmpty || text.startsWith('-')) {
+    return null;
+  }
+  final digits = text.startsWith('+') ? text.substring(1) : text;
+  final parts = digits.split('.');
+  if (parts.isEmpty || parts.length > 2) {
+    return null;
+  }
+  final wholeRaw = parts.first;
+  if (wholeRaw.isNotEmpty && !RegExp(r'^\d+$').hasMatch(wholeRaw)) {
+    return null;
+  }
+  if (parts.length == 2) {
+    if (parts[1].isEmpty || parts[1].length > 18 || !RegExp(r'^\d+$').hasMatch(parts[1])) {
+      return null;
+    }
+  } else if (wholeRaw.isEmpty) {
+    return null;
+  }
+  final whole = wholeRaw.isEmpty || RegExp(r'^0+$').hasMatch(wholeRaw)
+      ? '0'
+      : wholeRaw.replaceFirst(RegExp(r'^0+(?=\d)'), '');
+  return parts.length == 2 ? '$whole.${parts[1]}' : whole;
 }
 
 const _monthNames = [

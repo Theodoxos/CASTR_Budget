@@ -36,9 +36,6 @@ class BudgetStore extends ChangeNotifier {
   List<TransactionRecord> homeLastMonthTransactions = [];
   List<RecurringRule> rules = [];
   List<BankConnection> connections = [];
-  List<ChatLine> chat = [];
-  String? threadId;
-  bool chatBusy = false;
   double textScale = 1;
   final expandedBudgetCategories = <String, bool>{};
 
@@ -47,7 +44,6 @@ class BudgetStore extends ChangeNotifier {
     final base = prefs.getString('baseUrl') ?? 'http://127.0.0.1:8787';
     final password = prefs.getString('password') ?? '';
     final store = BudgetStore(BudgetApi(baseUrl: base, password: password));
-    store.threadId = prefs.getString('threadId');
     store.textScale = allowedTextScale(prefs.getDouble('textScale'));
     return store;
   }
@@ -318,7 +314,14 @@ class BudgetStore extends ChangeNotifier {
     return null;
   }
 
-  Future<void> addAccount(String name, String kind, int opening, {int? creditLimitCents, String? categoryId}) async {
+  Future<void> addAccount(
+    String name,
+    String kind,
+    int opening, {
+    int? creditLimitCents,
+    String? categoryId,
+    String? cryptoAmount,
+  }) async {
     try {
       await api.createAccount(
         name: name,
@@ -326,6 +329,7 @@ class BudgetStore extends ChangeNotifier {
         openingBalanceCents: opening,
         creditLimitCents: creditLimitCents,
         categoryId: categoryId,
+        cryptoAmount: cryptoAmount,
       );
       await refresh();
     } on ApiException catch (err) {
@@ -455,6 +459,23 @@ class BudgetStore extends ChangeNotifier {
     }
   }
 
+  Future<void> patchTransactions(Iterable<String> ids, Map<String, dynamic> payload) async {
+    try {
+      error = null;
+      for (final id in ids) {
+        await api.updateTransaction(id, payload);
+      }
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+      await refresh();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
+  }
+
   Future<void> removeTransaction(String id) async {
     await api.deleteTransaction(id);
     await refresh();
@@ -486,70 +507,10 @@ class BudgetStore extends ChangeNotifier {
     return result.import;
   }
 
-  Future<void> addGocardless(String label, String secretId, String secretKey, String requisitionId) async {
-    await api.createGocardless(
-      label: label,
-      secretId: secretId,
-      secretKey: secretKey,
-      requisitionId: requisitionId,
-    );
-    await refresh();
-  }
-
   Future<ImportResult> sync(String id) async {
     final result = await api.syncConnection(id);
     await refresh();
     return result;
-  }
-
-  Future<void> sendChat(String message) async {
-    chatBusy = true;
-    chat = [...chat, ChatLine(role: 'user', body: message)];
-    final index = chat.length;
-    chat = [...chat, ChatLine(role: 'assistant', body: '')];
-    notifyListeners();
-    try {
-      await for (final event in api.chat(message: message, threadId: threadId)) {
-        if (event['thread_id'] is String) {
-          threadId = event['thread_id'] as String;
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.setString('threadId', threadId!);
-        }
-        final delta = event['delta'];
-        if (delta is String && delta.isNotEmpty) {
-          final current = chat[index];
-          chat[index] = ChatLine(role: current.role, body: current.body + delta, proposal: current.proposal);
-        }
-        if (event['proposal'] is Map) {
-          final current = chat[index];
-          chat[index] = ChatLine(
-            role: current.role,
-            body: current.body,
-            proposal: Map<String, dynamic>.from(event['proposal'] as Map),
-          );
-        }
-        notifyListeners();
-      }
-    } on ApiException catch (err) {
-      final current = chat[index];
-      chat[index] = ChatLine(role: 'assistant', body: err.message, proposal: current.proposal);
-    } catch (_) {
-      chat[index] = ChatLine(role: 'assistant', body: 'The assistant is unavailable.');
-    } finally {
-      chatBusy = false;
-      notifyListeners();
-    }
-  }
-
-  Future<void> applyProposal(Map<String, dynamic> proposal) async {
-    final period = proposal['period'] as String? ?? this.period;
-    final lines = (proposal['lines'] as List<dynamic>? ?? [])
-        .map((item) => Map<String, dynamic>.from(item as Map))
-        .toList();
-    budget = await api.saveBudget(period, lines);
-    this.period = period;
-    notifyListeners();
-    await refresh();
   }
 
   String nameForAccount(String id) {
