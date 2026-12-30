@@ -16,4 +16,11 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string);
 // encoded in UTF-8. Returns an empty std::vector<std::string> on failure.
 std::vector<std::string> GetCommandLineArguments();
 
+// Puts this process in a Windows job so child processes (server.exe) are
+// killed when the window process exits, including Task Manager kills.
+void BindKillOnCloseJob();
+
+// Terminates server.exe processes this app started. Called on window close.
+void KillOwnedServerProcesses();
+
 #endif  // RUNNER_UTILS_H_

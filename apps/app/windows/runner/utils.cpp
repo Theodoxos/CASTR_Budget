@@ -3,6 +3,7 @@
 #include <flutter_windows.h>
 #include <io.h>
 #include <stdio.h>
+#include <tlhelp32.h>
 #include <windows.h>
 
 #include <iostream>
@@ -66,4 +67,51 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
     return std::string();
   }
   return utf8_string;
+}
+
+void BindKillOnCloseJob() {
+  HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  if (job == nullptr) {
+    return;
+  }
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {};
+  info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info,
+                               sizeof(info))) {
+    CloseHandle(job);
+    return;
+  }
+  if (!AssignProcessToJobObject(job, GetCurrentProcess())) {
+    CloseHandle(job);
+    return;
+  }
+  // Keep |job| open for the process lifetime. Closing it would kill this app.
+  static HANDLE kept_job = job;
+  (void)kept_job;
+}
+
+void KillOwnedServerProcesses() {
+  const DWORD self = GetCurrentProcessId();
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  PROCESSENTRY32W entry = {};
+  entry.dwSize = sizeof(entry);
+  if (Process32FirstW(snapshot, &entry)) {
+    do {
+      if (entry.th32ParentProcessID != self) {
+        continue;
+      }
+      if (_wcsicmp(entry.szExeFile, L"server.exe") != 0) {
+        continue;
+      }
+      HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
+      if (process) {
+        TerminateProcess(process, 1);
+        CloseHandle(process);
+      }
+    } while (Process32NextW(snapshot, &entry));
+  }
+  CloseHandle(snapshot);
 }
