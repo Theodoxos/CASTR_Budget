@@ -106,3 +106,15 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# Bundle server.exe next to the app for packaged Windows builds.
+set(BUDGET_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+install(CODE "
+  set(_rel \"${BUDGET_REPO_ROOT}/target/release/server.exe\")
+  set(_dbg \"${BUDGET_REPO_ROOT}/target/debug/server.exe\")
+  if(EXISTS \"\${_rel}\")
+    file(COPY \"\${_rel}\" DESTINATION \"${CMAKE_INSTALL_PREFIX}\")
+  elseif(EXISTS \"\${_dbg}\")
+    file(COPY \"\${_dbg}\" DESTINATION \"${CMAKE_INSTALL_PREFIX}\")
+  endif()
+  " CONFIGURATIONS Profile;Release COMPONENT Runtime)

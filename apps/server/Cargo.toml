@@ -20,6 +20,9 @@ tokio-stream = "0.1"
 tower-http = { version = "0.6", features = ["cors", "fs", "set-header"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

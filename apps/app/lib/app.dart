@@ -13,20 +13,30 @@ class BudgetApp extends StatefulWidget {
   State<BudgetApp> createState() => _BudgetAppState();
 }
 
-class _BudgetAppState extends State<BudgetApp> {
+class _BudgetAppState extends State<BudgetApp> with WidgetsBindingObserver {
   int _index = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.store.addListener(_onStore);
     widget.store.refresh();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.store.removeListener(_onStore);
+    widget.store.stopEmbeddedServer();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) {
+      widget.store.stopEmbeddedServer();
+    }
   }
 
   void _onStore() => setState(() {});

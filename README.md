@@ -6,21 +6,32 @@ The product rules are in [documents/requirements.md](documents/requirements.md).
 
 ## Run on this machine
 
-Two terminals, from the repository root:
+From the repository root, build the server once, then start the Windows app from `apps/app`:
 
 ```
-cargo run -p server
+cargo build -p server
 ```
 
 ```
 flutter run -d windows
 ```
 
-Run the second command from `apps/app`. The app calls `http://127.0.0.1:8787`. On Windows, plugin builds need Developer Mode so Flutter can create symlinks (`start ms-settings:developers`). The same UI is also served by the server after `flutter build web` when `BUDGET_WEB_DIR` points at `apps/app/build/web`.
+The app starts `server.exe` itself when nothing is already listening on `http://127.0.0.1:8787`. In this source tree it uses `data/budget.db`. A packaged copy of `budget_app.exe` with `server.exe` beside it uses `%APPDATA%\Budget`. If you already have `cargo run -p server` in another terminal, the app uses that process instead of starting a second one.
 
-The server listens on localhost. The database file is `data/budget.db`. The first start creates the tables in that file. If the file is missing, the server creates it.
+On Windows, plugin builds need Developer Mode so Flutter can create symlinks (`start ms-settings:developers`). The same UI is also served by the server after `flutter build web` when `BUDGET_WEB_DIR` points at `apps/app/build/web`.
 
-`scripts/run-desktop.ps1` starts the server with the database under `%APPDATA%\Budget` and launches the Windows app. `scripts/run-desktop.sh` does the same for Linux or macOS, using `~/.local/share/budget`.
+The first start creates the tables in the database file. If the file is missing, the server creates it.
+
+`scripts/run-desktop.ps1` builds the server and runs the Windows app. `scripts/run-desktop.sh` still starts the server, then the Linux or macOS app, with data under `~/.local/share/budget`.
+
+To build a folder you can zip and run without Rust or Flutter:
+
+```
+cargo build -p server --release
+flutter build windows
+```
+
+`server.exe` is copied next to `budget_app.exe` in `apps/app/build/windows/x64/runner/Release`.
 
 ## Server settings
 

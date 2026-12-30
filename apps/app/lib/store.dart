@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' hide Category;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
+import 'embedded_server.dart';
 import 'models.dart';
 import 'money.dart';
 
@@ -38,6 +39,7 @@ class BudgetStore extends ChangeNotifier {
   List<BankConnection> connections = [];
   double textScale = 1;
   final expandedBudgetCategories = <String, bool>{};
+  final embeddedServer = EmbeddedServer();
 
   static Future<BudgetStore> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -45,7 +47,24 @@ class BudgetStore extends ChangeNotifier {
     final password = prefs.getString('password') ?? '';
     final store = BudgetStore(BudgetApi(baseUrl: base, password: password));
     store.textScale = allowedTextScale(prefs.getDouble('textScale'));
+    final startError = await store.embeddedServer.ensureStarted(
+      baseUrl: store.baseUrl,
+      healthy: store.api.health,
+    );
+    if (startError != null) {
+      store.error = startError;
+    }
     return store;
+  }
+
+  void stopEmbeddedServer() {
+    embeddedServer.stop();
+  }
+
+  @override
+  void dispose() {
+    stopEmbeddedServer();
+    super.dispose();
   }
 
   String get baseUrl => api.baseUrl;

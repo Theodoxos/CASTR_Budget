@@ -1154,6 +1154,7 @@ fn build_state(db: Db, port: u16, password: Option<String>) -> AppState {
 
 #[tokio::main]
 async fn main() {
+    hide_console_if_requested();
     let bind = std::env::var("BUDGET_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = std::env::var("BUDGET_PORT")
         .ok()
@@ -1192,6 +1193,17 @@ async fn main() {
     if let Err(err) = axum::serve(listener, app).await {
         eprintln!("server error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn hide_console_if_requested() {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("BUDGET_HIDE_CONSOLE").is_some() {
+            unsafe {
+                windows_sys::Win32::System::Console::FreeConsole();
+            }
+        }
     }
 }
 
