@@ -28,7 +28,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1520, 1320);
-  if (!window.Create(L"CASTR_Budget", origin, size)) {
+  if (!window.Create(L"CASTR Budget", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

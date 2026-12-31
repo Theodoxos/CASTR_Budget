@@ -60,7 +60,7 @@ class _BudgetAppState extends State<BudgetApp> with WidgetsBindingObserver {
       Icons.account_balance,
     ];
     return MaterialApp(
-      title: 'CASTR_Budget',
+      title: 'CASTR Budget',
       theme: budgetTheme(),
       builder: (context, child) {
         return MediaQuery(

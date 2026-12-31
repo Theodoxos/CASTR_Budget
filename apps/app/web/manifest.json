@@ -1,6 +1,6 @@
 {
-    "name": "CASTR_Budget",
-    "short_name": "CASTR_Budget",
+    "name": "CASTR Budget",
+    "short_name": "CASTR Budget",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",

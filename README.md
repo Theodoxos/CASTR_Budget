@@ -1,4 +1,4 @@
-# CASTR_Budget
+# CASTR Budget
 
 A local budgeting app. The Flutter client talks to a Rust server. The server owns one SQLite file.
 

@@ -107,6 +107,11 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
 
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/resources/app_icon.ico"
+  DESTINATION "${CMAKE_INSTALL_PREFIX}"
+  CONFIGURATIONS Profile;Release
+  COMPONENT Runtime)
+
 # Bundle server.exe next to the app for packaged Windows builds.
 set(BUDGET_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 install(CODE "
