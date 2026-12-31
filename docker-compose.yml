@@ -9,11 +9,6 @@ services:
       BUDGET_PASSWORD: ${BUDGET_PASSWORD:?set BUDGET_PASSWORD}
       BUDGET_DATA_DIR: /data
       BUDGET_WEB_DIR: /app/web
-      ASSISTANT_PYTHON: /app/venv/bin/python
-      ASSISTANT_SCRIPT: /app/assistant/assistant.py
-      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
-      LLM_MODEL: ${LLM_MODEL:-llama3.2}
-      LLM_API_KEY: ${LLM_API_KEY:-}
     volumes:
       - budget-data:/data
 volumes:

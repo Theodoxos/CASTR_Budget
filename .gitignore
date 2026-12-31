@@ -17,5 +17,6 @@ data/backups/
 *.pyc
 .idea/
 .vscode/
+.cursor/
 documents/
 dist/
