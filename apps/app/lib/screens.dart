@@ -3854,17 +3854,20 @@ class _ActivityScreenState extends State<ActivityScreen> {
   }
 
   Future<void> _addTransaction(BuildContext context) async {
-    if (store.accounts.where((account) => !account.closed).isEmpty) {
+    final openAccounts = store.accounts.where((account) => !account.closed).toList();
+    if (openAccounts.isEmpty) {
+      _needAccount(context);
       return;
     }
     final payee = TextEditingController();
     final amount = TextEditingController();
     final note = TextEditingController();
     var kind = 'expense';
-    var accountId = store.accounts.first.id;
+    var accountId = openAccounts.first.id;
     String? categoryId;
-    String? otherId = store.accounts.length > 1 ? store.accounts[1].id : null;
+    String? otherId = openAccounts.length > 1 ? openAccounts[1].id : null;
     var date = todayIso();
+    String? formError;
     void alignAccounts() {
       final from = _fromAccounts(store, kind);
       if (from.isNotEmpty && !from.any((account) => account.id == accountId)) {
@@ -3882,10 +3885,10 @@ class _ActivityScreenState extends State<ActivityScreen> {
     alignAccounts();
     final saved = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('New transaction'),
-        content: StatefulBuilder(
-          builder: (context, setLocal) => SingleChildScrollView(
+      builder: (context) => StatefulBuilder(
+        builder: (context, setLocal) => AlertDialog(
+          title: const Text('New transaction'),
+          content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -3894,6 +3897,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
                   onSelected: (value) => setLocal(() {
                     kind = value;
                     categoryId = null;
+                    formError = null;
                     alignAccounts();
                   }),
                 ),
@@ -3974,14 +3978,43 @@ class _ActivityScreenState extends State<ActivityScreen> {
                   },
                 ),
                 TextField(controller: note, decoration: const InputDecoration(labelText: 'Note')),
+                if (formError != null) ...[
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(formError!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                  ),
+                ],
               ],
             ),
           ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () {
+                final cents = parseDollars(amount.text);
+                if (payee.text.trim().isEmpty) {
+                  setLocal(() => formError = 'Enter a payee.');
+                  return;
+                }
+                if (cents == null || cents <= 0) {
+                  setLocal(() => formError = 'Enter an amount, like 12.50.');
+                  return;
+                }
+                if (_fromAccounts(store, kind).isEmpty) {
+                  setLocal(() => formError = 'No account can post this type of transaction.');
+                  return;
+                }
+                if ((kind == 'transfer' || kind == 'debt_payment') && otherId == null) {
+                  setLocal(() => formError = 'Pick a destination account.');
+                  return;
+                }
+                Navigator.pop(context, true);
+              },
+              child: const Text('Add'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Add')),
-        ],
       ),
     );
     final cents = parseDollars(amount.text);
@@ -3993,7 +4026,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
         cents > 0 &&
         (kind != 'income' || _fromAccounts(store, kind).isNotEmpty) &&
         ((kind != 'transfer' && kind != 'debt_payment') || otherId != null) &&
-        (kind != 'expense' || matchingCategory);
+        (kind != 'expense' || matchingCategory || categoryId == null);
     if (canSave) {
       final payload = <String, dynamic>{
         'account_id': accountId,
@@ -4022,6 +4055,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
 
   Future<void> _addRule(BuildContext context) async {
     if (store.accounts.where((account) => !account.closed).isEmpty) {
+      _needAccount(context);
       return;
     }
     final payee = TextEditingController();
@@ -4170,7 +4204,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
         cents > 0 &&
         (kind != 'income' || _fromAccounts(store, kind).isNotEmpty) &&
         ((kind != 'transfer' && kind != 'debt_payment') || otherId != null) &&
-        (kind != 'expense' || matchingCategory);
+        (kind != 'expense' || matchingCategory || categoryId == null);
     if (canSave) {
       await store.addRecurring({
         'payee': payee.text.trim(),
@@ -4360,7 +4394,7 @@ class _ActivityScreenState extends State<ActivityScreen> {
         cents > 0 &&
         (kind != 'income' || _fromAccounts(store, kind).isNotEmpty) &&
         ((kind != 'transfer' && kind != 'debt_payment') || otherId != null) &&
-        (kind != 'expense' || matchingCategory);
+        (kind != 'expense' || matchingCategory || categoryId == null);
     if (canSave) {
       await store.updateRecurring(rule.id, {
         'payee': payee.text.trim(),
@@ -5396,7 +5430,7 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
     if ((_kind == 'transfer' || _kind == 'debt_payment') && _otherId == null) {
       return;
     }
-    if (_kind == 'expense' && !_isExpenseLeaf(widget.store, _categoryId)) {
+    if (_kind == 'expense' && _categoryId != null && !_isExpenseLeaf(widget.store, _categoryId)) {
       return;
     }
     Navigator.pop(
@@ -5539,7 +5573,9 @@ class _EditTransactionDialogState extends State<_EditTransactionDialog> {
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
         FilledButton(
           onPressed: (needsDest && _otherId == null) ||
-                  (_kind == 'expense' && !_isExpenseLeaf(widget.store, _categoryId))
+                  (_kind == 'expense' &&
+                      _categoryId != null &&
+                      !_isExpenseLeaf(widget.store, _categoryId))
               ? null
               : _save,
           child: const Text('Save'),
@@ -5868,10 +5904,16 @@ Widget _loanCategoryMenu({
   );
 }
 
+void _needAccount(BuildContext context) {
+  ScaffoldMessenger.of(context).showSnackBar(
+    const SnackBar(content: Text('Add an account on the Accounts tab first.')),
+  );
+}
+
 Widget _groupedCategoryMenu({
   required BudgetStore store,
   required String? value,
-  required ValueChanged<String> onSelected,
+  required ValueChanged<String?> onSelected,
 }) {
   final sections = _expenseCategoryGroups(store);
   final leafIds = {for (final section in sections) for (final category in section.categories) category.id};
@@ -5884,13 +5926,13 @@ Widget _groupedCategoryMenu({
       }
     }
   }
-  final selected = leafIds.contains(value) ? value : null;
+  final selected = leafIds.contains(value) ? value! : '';
   return DropdownButtonFormField<String>(
     key: ValueKey('category-$selected-${leafIds.join()}'),
     initialValue: selected,
-    hint: const Text('Choose a category'),
     decoration: const InputDecoration(labelText: 'Category'),
     items: [
+      const DropdownMenuItem(value: '', child: Text('Uncategorized')),
       for (final section in sections) ...[
         DropdownMenuItem(
           enabled: false,
@@ -5917,7 +5959,9 @@ Widget _groupedCategoryMenu({
       ],
     ],
     onChanged: (id) {
-      if (id != null && !id.startsWith('__header-')) {
+      if (id == null || id.isEmpty) {
+        onSelected(null);
+      } else if (!id.startsWith('__header-')) {
         onSelected(id);
       }
     },
