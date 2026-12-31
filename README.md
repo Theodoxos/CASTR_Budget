@@ -36,14 +36,5 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 | `BUDGET_PORT` | `8787` | Port |
 | `BUDGET_DATA_DIR` | `data` | Directory that contains `budget.db` |
 | `BUDGET_PASSWORD` | empty | Required when the bind address is not localhost |
-| `BUDGET_WEB_DIR` | empty | Folder of the Flutter web build to serve |
 
 `GET /health` returns `{"status":"ok"}` and does not require the password. Other routes do, when a password is set (`Authorization: Bearer <password>`).
-
-## Docker
-
-```
-docker compose up --build
-```
-
-Publishes port 8787 and stores the database in the `budget-data` volume. Set `BUDGET_PASSWORD` in the environment first.

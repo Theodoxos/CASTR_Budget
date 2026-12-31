@@ -1,5 +1,3 @@
-#[allow(dead_code)]
-mod csv_import;
 mod sync;
 
 use std::net::IpAddr;
